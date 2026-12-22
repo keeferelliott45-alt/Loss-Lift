@@ -30,27 +30,31 @@ SHAPE = {
     "metrics": {"claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred",
                 "incurred_note",
                 "premium", "loss_ratio", "loss_ratio_note", "years_complete", "years_required"},
-    "documents": {"id", "attachment_id", "position", "filename", "sha256", "outcome", "reason",
+    "documents": {"id", "recovery_column", "attachment_id", "position", "filename", "sha256", "outcome", "reason",
                   "set_aside", "status", "carrier", "line", "policy", "terms", "valued_at",
                   "age_days", "current", "method", "pages", "runs", "claims", "tie", "basis",
                   "blocking"},
     "years": {"key", "label", "start", "end", "cells", "claims", "open", "paid", "reserve",
               "recovery", "recovery_note", "incurred", "largest", "premium", "loss_ratio", "note"},
     "attention": {"id", "kind", "level", "title", "detail", "document_id", "attachment_id",
-                  "claim_row_id", "field", "expected", "actual", "delta", "page", "rule",
+                  "claim_row_id", "field", "expected", "actual", "delta", "proof", "page", "rule",
                   "request_id", "findings"},
     "claims": {"row_id", "document_id", "run_id", "number", "line", "carrier", "policy", "year",
                "date_of_loss", "date_reported", "status", "description", "claimant", "paid",
                "reserve", "recovery", "incurred", "valued_at", "history", "development", "page",
-               "method", "trusted", "note", "dropped", "edits"},
-    "requests": {"id", "kind", "carrier", "line", "policy", "term", "text"},
-    "account_total": {"claims", "open", "incurred", "premium_expired", "incurred_expired",
+               "method", "trusted", "note", "dropped", "edits", "paid_indemnity", "paid_medical",
+               "paid_expense"},
+    "notes": {"text", "rule", "document_ids", "findings"},
+    "requests": {"id", "kind", "carrier", "line", "policy", "term", "ask_label", "text"},
+    "account_total": {"claims", "open", "paid", "reserve", "recovery", "incurred", "largest",
+                      "latest_runs_incurred", "dropped_incurred", "dropped_count", "confirmed",
+                      "totals_final", "premium_expired", "incurred_expired",
                       "loss_ratio_expired", "note"},
     "large_claims": {"document_id", "row_id", "movement"},
 }
 CELL = {"state", "term_key", "carrier", "policy", "start", "end", "valued_at", "age_days",
-        "claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred", "premium",
-        "loss_ratio", "in_force", "months", "suspect", "dropped_count", "dropped_incurred",
+        "claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred", "largest",
+        "premium", "loss_ratio", "in_force", "months", "suspect", "dropped_count", "dropped_incurred",
         "corrected", "note", "document_ids", "terms"}
 
 
@@ -113,14 +117,17 @@ def test_each_documents_status_is_the_canonical_one():
 def test_the_scenario_asks_its_questions_in_order():
     assert titles(view_of()) == [
         "Auto does not tie to the carrier's total",
-        "Schedule of values 2027.xlsx was not read",
         "GL 2023 is not in the file",
-        "GL 2022 and 2024 are valued 167 days before submission",
+        "GL 2022 and 2024 not currently valued",
         "GL claim FC-25-0152 is missing from the later run",
-        "GL claim FC-25-0131 went up by 83,500.00",
-        "Not every loss run says how expense and the deductible are treated",
-        "1 note on runs that tie",
+        "FC-25-0131 developed +83,500.00",
+        "ALAE and deductible basis not stated",
+        "Schedule of values 2027.xlsx not reviewed",
     ]
+    # Seen on a run that ties, and nothing to do about it: not a question.
+    [note] = view_of()["notes"]
+    assert note["text"].startswith("Claim OGL-24-156: Nothing paid and nothing reserved.")
+    assert note["document_ids"] == ["doc-gl-old"] and note["rule"] == "R-17"
 
 
 def test_a_mismatch_is_one_item_naming_the_claim_that_explains_it():
@@ -132,6 +139,12 @@ def test_a_mismatch_is_one_item_naming_the_claim_that_explains_it():
     assert (item["claim_row_id"], item["field"], item["page"]) == (wrong.row_id, "incurred_total", 3)
     assert (item["expected"], item["actual"], item["delta"]) == ("134832.15", "184832.15", "50000.00")
     assert len(item["findings"]) == len(auto.reconciliation.findings)  # merged, none lost
+    assert item["proof"] == ("Paid 18,400.00 + reserve 0.00 \u2212 recovery 0.00 = 18,400.00. "
+                             "We read 68,400.00.")
+    assert item["detail"].endswith("is out by the same amount: we read 68,400.00.")
+    # The page shows something else: what is wrong is our reading of it.
+    assert "document shows" not in json.dumps(view)
+    assert any("but we read 68,400.00." in f["message"] for f in item["findings"])
     tie = next(d["tie"] for d in view["documents"] if d["id"] == "doc-auto")
     assert tie == {"field": "incurred_total", "printed": "134832.15", "extracted": "184832.15",
                    "delta": "50000.00", "ties": False, "page": 4}
@@ -249,7 +262,7 @@ def test_a_corrected_cell_shows_what_was_read_and_what_was_typed():
     assert row["method"] == "vision"
     before = {y["key"]: y["cells"]["AUTO"] for y in view_of()["years"]}
     after = {y["key"]: y["cells"]["AUTO"] for y in view["years"]}
-    assert (before["2024"]["loss_ratio"], after["2024"]["loss_ratio"]) == ("215.7", "101.8")
+    assert (before["2024"]["loss_ratio"], after["2024"]["loss_ratio"]) == ("111.5", "52.6")
     assert [k for k, cell in after.items() if cell["corrected"]] == ["2024"]
     assert not any(cell["corrected"] for cell in before.values())
     # Put back what was read, and nothing is corrected any more.
@@ -336,7 +349,8 @@ def test_a_recovery_column_that_is_not_printed_is_said_not_zeroed():
 def test_the_basis_question_is_one_item_and_does_not_hold_a_clean_account():
     view = files(document("a.pdf", [claim("A", date(2026, 2, 1), "10")], **ONE), lookback_years=1)
     assert view["account"]["status"] == "ready"
-    assert view["documents"][0]["basis"] == {"alae": "not stated", "deductible": "not stated"}
+    assert view["documents"][0]["basis"] == {
+        "alae": "not stated", "alae_evidence": None, "deductible": "not stated"}
     item = next(i for i in view["attention"] if i["kind"] == "basis")
     assert (item["level"], item["request_id"]) == ("watch", "basis")
     assert {f["rule"] for f in item["findings"]} == {"R-18"} and len(item["findings"]) == 2
@@ -383,12 +397,144 @@ def test_as_of_defaults_to_the_day_the_email_was_sent():
     assert default_request(None).as_of == date.today()
     moved = replace(scenario_request(), as_of=date(2026, 12, 31))
     view = build_view(*scenario(), request=moved)
-    assert "GL 2022 and 2024 are valued 184 days before Dec 31, 2026" in titles(view)
+    stale = next(i for i in view["attention"] if i["kind"] == "stale")
+    assert "Valued Jun 30, 2026, 184 days before Dec 31, 2026." in stale["detail"]
 
 
-def test_order_attention_puts_blocking_first():
-    items = [{"id": k + v, "level": v, "kind": k} for v in ("watch", "ask", "blocking")
-             for k in ("stale", "missing", "attachment", "mismatch")]
-    ordered = order_attention(items)
-    assert [i["level"] for i in ordered] == ["blocking"] * 4 + ["ask"] * 4 + ["watch"] * 4
-    assert [i["kind"] for i in ordered[:4]] == ["mismatch", "attachment", "missing", "stale"]
+def test_attention_is_in_the_order_to_deal_with_it():
+    def item(id, kind, level):
+        return {"id": id, "kind": kind, "level": level}
+    wanted = [
+        item("run:a", "mismatch", "blocking"), item("run:b", "finding", "blocking"),
+        item("identity:x", "identity", "blocking"), item("attachment:1", "attachment", "blocking"),
+        item("identity:line", "identity", "ask"), item("missing:GL", "missing", "ask"),
+        item("stale:a", "stale", "ask"), item("dropped:a", "dropped", "ask"),
+        item("development:a", "development", "watch"), item("identity:outside", "identity", "watch"),
+        item("premium:unused", "finding", "watch"), item("basis", "basis", "watch"),
+        item("file:2", "attachment", "blocking")]
+    ordered = [i["id"] for i in order_attention(wanted[::-1])]
+    place = {id: index for index, id in enumerate(ordered)}
+    assert [place[i["id"]] for i in wanted if i["kind"] in (
+        "mismatch", "missing", "stale", "dropped", "development", "basis")] == [0, 5, 6, 7, 8, 11]
+    assert set(ordered[1:4]) == {"run:b", "identity:x", "attachment:1"}
+    assert ordered[4] == "identity:line" and ordered[-1] == "file:2"
+
+
+# --- what must never be decided in silence ----------------------------------
+
+
+def test_a_claim_under_two_spellings_of_one_policy_blocks_the_account():
+    old = document("old.pdf", [claim("A-1", date(2026, 2, 1), "10")], policy="GL-1",
+                   terms=[year(2026)], valued=date(2026, 10, 31))
+    new = document("new.pdf", [claim("A-1", date(2026, 2, 1), "90")], policy="GL 1", **ONE)
+    view = files(old, new, lookback_years=1)
+    assert view["account"]["status"] == "needs_review" and len(view["claims"]) == 2
+    assert view["metrics"]["incurred"] is None
+    assert "may be counted twice" in view["metrics"]["incurred_note"]
+    assert view["account_total"]["incurred"] is None and view["line_totals"]["GL"]["incurred"] is None
+    [item] = [i for i in view["attention"] if i["kind"] == "identity"]
+    assert item["level"] == "blocking" and item["title"].startswith("1 GL claim is listed twice")
+    assert "GL-1 and" in item["detail"] and "GL 1." in item["detail"]
+    assert not any(c["trusted"] for c in view["claims"])
+
+
+def test_two_runs_of_one_day_that_disagree_block_and_say_what_each_has():
+    a = document("a.pdf", [claim("A-1", date(2026, 2, 1), "10")], **ONE)
+    b = document("b.pdf", [claim("A-1", date(2026, 2, 1), "90")], **ONE)
+    view = files(a, b, lookback_years=1)
+    assert view["years"][0]["cells"]["GL"]["state"] == "review"
+    [item] = [i for i in view["attention"] if i["level"] == "blocking"]
+    assert item["title"] == "Two GL runs valued Nov 30, 2026 disagree on A-1"
+    assert "90.00 on b.pdf and 10.00 on a.pdf" in item["detail"]
+    assert view["claims"][0]["note"] == "a.pdf, valued the same day, has incurred total 10.00."
+
+
+def packet(insureds, name="packet.pdf"):
+    runs = [LogicalRun(run_id=f"run-{n}", pages=[n], confidence=RunConfidence.PRINTED,
+                       carrier="Ostermead Indemnity", policy_number=f"P-{n}", named_insured=insured,
+                       line_of_business="GL", valuation_date=FRESH,
+                       policy_period_start=date(2026, 1, 1), policy_period_end=date(2027, 1, 1),
+                       printed_totals={"incurred_total": Decimal(10 * n)})
+            for n, insured in enumerate(insureds, start=1)]
+    return document(name, [claim(f"C-{n}", date(2026, 2, 1), str(10 * n), page=n, row=1)
+                           for n in range(1, len(runs) + 1)],
+                    totals={}, runs=runs, page_count=len(runs), insured=insureds[0])
+
+
+def test_a_packet_holding_a_second_insured_is_two_accounts():
+    doc = packet([INSURED, "Someone Else Inc", INSURED])
+    before = doc.model_dump()
+    found = results(doc)
+    view = build_view(None, found, request=scenario_request(lookback_years=1))
+    assert canonical_status(found["packet.pdf"].reconciliation) is DocumentStatus.CLEAN
+    assert view["account"]["name"] == INSURED and view["account"]["established"] is False
+    assert view["account"]["status"] == "needs_review"
+    assert view["metrics"]["claims"] == 2 and view["metrics"]["incurred"] is None
+    assert "more than one insured" in view["metrics"]["incurred_note"]
+    assert view["account_total"]["incurred"] is None and not view["account_total"]["totals_final"]
+    stranger = next(c for c in view["claims"] if c["number"] == "C-2")
+    assert (stranger["year"], stranger["run_id"]) == (None, "run-2")
+    assert "Someone Else Inc" in stranger["note"] and len(view["claims"]) == 3
+    [item] = [i for i in view["attention"] if i["level"] == "blocking"]
+    assert item["title"] == "The loss runs name 2 insureds" and item["page"] == 2
+    assert "packet.pdf holds loss runs of more than one." in item["detail"]
+    assert INSURED not in view["request_message"] and doc.model_dump() == before
+
+
+def test_a_packet_of_one_insured_stays_whole_and_a_nameless_run_is_never_lent_a_name():
+    one = files(packet([INSURED, INSURED.upper(), None]), lookback_years=1)
+    assert one["metrics"]["claims"] == 3 and one["metrics"]["incurred"] == "60.00"
+    mixed = files(packet([INSURED, "Someone Else Inc", None]), lookback_years=1)
+    assert mixed["metrics"]["claims"] == 1 and len(mixed["claims"]) == 3
+    assert "does not name the insured" in next(
+        c for c in mixed["claims"] if c["number"] == "C-3")["note"]
+
+
+def test_a_run_that_gave_no_claims_shows_nothing_and_says_why():
+    view = files(document("a.pdf", [claim("A", date(2026, 2, 1), "10")], **ONE),
+                 document("wc.pdf", [], line="WC", policy="W-1", totals={}, **ONE), lookback_years=1)
+    cell = view["years"][0]["cells"]["WC"]
+    for held in (cell, cell["terms"][0]):
+        assert {held[f] for f in ("claims", "open", "paid", "reserve", "incurred")} == {None}
+        assert "no claims were read from wc.pdf" in held["note"]
+    for held in (view["line_totals"]["WC"], view["account_total"], view["metrics"]):
+        assert held["incurred"] is None
+    assert "no claims were read from wc.pdf" in view["metrics"]["incurred_note"]
+    assert "0.00" not in json.dumps([cell, view["line_totals"]["WC"]])
+    alone = files(document("wc.pdf", [], line="WC", totals={}, valued=FRESH), lookback_years=1)
+    assert alone["metrics"]["incurred"] is None and alone["metrics"]["claims"] == 0
+
+
+def test_a_total_is_final_only_when_nothing_is_open():
+    def final(view):
+        return {**{line: t["totals_final"] for line, t in view["line_totals"].items()},
+                "all": view["account_total"]["totals_final"]}
+    assert final(view_of()) == {"GL": False, "AUTO": False, "WC": True, "all": False}
+    assert final(view_of(corrected=True)) == {"GL": False, "AUTO": True, "WC": True, "all": False}
+    assert view_of()["line_totals"]["AUTO"]["confirmed"] is False
+    assert view_of()["line_totals"]["GL"]["confirmed"] is True
+    submission, found = scenario()
+    submission.attachments = [submission.attachments[0], submission.attachments[-1]]
+    def comp():
+        return build_view(submission, {"doc-wc": found["doc-wc"]}, request=scenario_request())
+    assert comp()["account_total"]["totals_final"] is False  # a file nobody has looked at
+    submission.attachments[-1].set_aside = True
+    assert comp()["account_total"]["totals_final"] is True
+
+
+def test_the_runs_own_columns_show_that_expense_is_in_paid():
+    view = view_of()
+    basis = {d["filename"]: d["basis"] for d in view["documents"] if d["basis"]}
+    comp = basis["Quillhaven WC loss run 2022-2026.pdf"]
+    assert comp == {"alae": "paid expense included", "deductible": "not stated", "alae_evidence":
+                    "Paid indemnity, medical and expense add to total paid on all 19 rows."}
+    assert {b["alae"] for b in basis.values() if b is not comp} == {"not stated"}
+    ask = next(r for r in view["requests"] if r["id"] == "basis")
+    assert "for Fennick Casualty, Ostermead Indemnity and Dunmarrow Casualty whether" in ask["text"]
+    row = next(c for c in view["claims"] if c["number"] == "QW23-0317")
+    assert (row["paid_indemnity"], row["paid_medical"], row["paid_expense"]) == (
+        "17450.00", "22100.00", "2310.00")
+
+
+def test_the_message_greets_the_sender():
+    assert view_of()["request_message"].startswith("Hello Dana,\n\nThank you")

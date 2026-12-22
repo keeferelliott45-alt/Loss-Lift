@@ -129,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(head if self.command == "HEAD" else head + data)
 
     def _json(self, status: int, answer: dict[str, Any]) -> None:
-        self._send(status, json.dumps(answer, ensure_ascii=False).encode("utf-8"),
+        # Escaped to ASCII, so no text a file or a person gave can fail to encode.
+        self._send(status, json.dumps(answer).encode("ascii"),
                    "application/json; charset=utf-8")
 
     def _refuse(self, status: int, message: str) -> None:

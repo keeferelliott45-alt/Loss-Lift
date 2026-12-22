@@ -161,6 +161,7 @@ const count = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`
 const sentence = (text) => text.charAt(0).toUpperCase() + text.slice(1)
 const listed = (items) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`)
 
+const curly = (text) => (text || '').replace(/(\w)'/g, '$1\u2019')
 const cents = (value) => Math.round(Number(value || 0) * 100)
 function money(value) {
   if (value == null || value === '') return null
@@ -191,6 +192,7 @@ const cross = (cls = '') => h('svg', { class: `cross ${cls}`, ...PEN },
   h('path', { d: 'M4 4.5 16 15.5M15.5 4 4.5 16' }))
 const chevron = (back) => h('svg', { class: 'chev', ...PEN },
   h('path', { d: back ? 'M12.5 4 6.5 10l6 6' : 'M7.5 4l6 6-6 6' }))
+const sign = (plus) => h('svg', { class: 'chev', ...PEN }, h('path', { d: plus ? 'M10 4v12M4 10h12' : 'M4 10h12' }))
 const arrow = () => [h('span', { class: 'vh' }, ' to '), h('svg', { class: 'arrow', ...PEN, 'stroke-width': '1.8' }, h('path', { d: 'M2.5 10.5h14M11.5 5.5l5 5-5 5' }))]
 const absent = (text = 'not printed') => h('span', { class: 'absent' }, text)
 
@@ -215,16 +217,16 @@ function jpegSize(head) {
   return null
 }
 const pct = (n) => `${(n * 100).toFixed(3)}%`
-// The outline stands `gap` pixels clear of the figure it marks.
-const place = ([x0, y0, x1, y1], gap = 0) => `left:calc(${pct(x0)} - ${gap}px);top:calc(${pct(y0)} - ${gap}px);width:calc(${pct(x1 - x0)} + ${2 * gap}px);height:calc(${pct(y1 - y0)} + ${2 * gap}px)`
+// The outline stands a few pixels clear of the figure it marks: more at its sides than over it, where the next row is.
+const place = ([x0, y0, x1, y1], side = 0, over = side) => `left:calc(${pct(x0)} - ${side}px);top:calc(${pct(y0)} - ${over}px);width:calc(${pct(x1 - x0)} + ${2 * side}px);height:calc(${pct(y1 - y0)} + ${2 * over}px)`
 
-/** One magnified window onto the page: `x`, `y`, `w`, `ht` are page fractions. */
-function crop(url, { x, w }, y, ht, aspect, share, marks) {
+/** One magnified window onto the page: a column and a band of it, as page fractions. */
+function crop(url, { x, w }, { y, ht }, aspect, share, folds, marks) {
   const inside = ([x0, y0, x1, y1]) => [(x0 - x) / w, (y0 - y) / ht, (x1 - x) / w, (y1 - y) / ht]
-  return h('div', { class: 'crop', style: share === 1 ? 'width:100%' : `width:calc((100% - 6px) * ${share.toFixed(5)})` },
+  return h('div', { class: 'crop', style: `width:calc((100% - ${6 * folds}px) * ${share.toFixed(5)})` },
     h('div', { class: 'crop-box', style: `padding-bottom:${pct((ht / w) / aspect)}` },
       h('img', { src: url, alt: '', style: `width:${pct(1 / w)};left:${pct(-x / w)};top:${pct(-y / ht)}` }),
-      marks.map((box) => h('i', { class: 'cell-mark', style: place(inside(box), 2) }))))
+      marks.map((box) => h('i', { class: 'cell-mark', style: place(inside(box), 5, 2) }))))
 }
 
 /** Where a page has ink, so that a window onto it can end between words and never through one. */
@@ -242,7 +244,28 @@ async function readInk(doc, url) {
   const { data } = context.getImageData(0, 0, width, height)
   const dark = new Uint8Array(width * height)
   for (let i = 0; i < dark.length; i++) dark[i] = data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2] < 480 ? 1 : 0
-  return { width, height, dark }
+  return printBlack({ width, height, dark })
+}
+
+/** Headings are often printed white on a dark band. Turned over, they are words like any other. */
+export function printBlack(ink) {
+  const { width, height, dark } = ink
+  const filled = (y) => {
+    let n = 0
+    for (let x = 0; x < width; x++) n += dark[y * width + x]
+    return n > width * 0.5
+  }
+  for (let y = 0; y < height; y++) {
+    if (!filled(y)) continue
+    const from = y
+    while (y < height && filled(y)) y++
+    if (y - from < height * 0.01) continue // a rule
+    const row = dark.subarray(from * width, (from + 1) * width)
+    const left = row.indexOf(1)
+    const right = row.lastIndexOf(1)
+    for (let at = from; at < y; at++) for (let x = left; x <= right; x++) dark[at * width + x] ^= 1
+  }
+  return ink
 }
 
 /** Runs of the page with nothing printed in them, as [from, to] fractions along one axis. */
@@ -255,6 +278,13 @@ function blanks(ink, along, [x0, y0, x1, y1]) {
     let n = 0
     for (let x = left; x < right; x++) n += dark[y * width + x]
     lines.push(n > (right - left) * 0.8 ? 0 : n)
+  }
+  if (along === 'x') { // nor is a row of dashes: print is taller than a rule
+    for (let y = 0, from = 0; y <= lines.length; y++) {
+      if (lines[y]) continue
+      if (y - from <= height * 0.0035) lines.fill(0, from, y)
+      from = y + 1
+    }
   }
   const inked = along === 'y' ? lines : Array.from({ length: right - left }, (_, i) => {
     for (let y = top; y < bottom; y++) if (lines[y - top] && dark[y * width + left + i]) return 1
@@ -270,31 +300,159 @@ function blanks(ink, along, [x0, y0, x1, y1]) {
   return found
 }
 
-/** The two windows of the close-up: which claim it is, and the figure, with the rows above and nothing cut. */
-export function closeUp(ink, box, cell, aspect, tight) {
+/** Where one axis has print, as [from, to] fractions: the other half of `blanks`, with near neighbours joined. */
+function printed(ink, along, area, join) {
+  const from = along === 'y' ? area[1] : area[0]
+  const to = along === 'y' ? area[3] : area[2]
+  const found = []
+  let at = from
+  for (const [a, b] of [...blanks(ink, along, area), [to, to]]) {
+    if (a > at + 0.0004) {
+      const last = found[found.length - 1]
+      if (last && at - last[1] < join) last[1] = a
+      else found.push([at, a])
+    }
+    at = b
+  }
+  return found
+}
+
+/** Whether a word of print is an amount: two figures from its end there is a point, low and by itself. */
+function isAmount(ink, [x0, x1], [y0, y1]) {
+  const { width, height, dark } = ink
+  const top = Math.floor(y0 * height), bottom = Math.ceil(y1 * height)
+  const parts = [] // each glyph, as the highest row it reaches
+  let glyph = null
+  for (let x = Math.floor(x0 * width); x <= Math.ceil(x1 * width); x++) {
+    let high = bottom
+    for (let y = top; y < bottom; y++) if (dark[y * width + x]) { high = y; break }
+    if (high < bottom) { glyph = Math.min(glyph ?? bottom, high) } else if (glyph != null) { parts.push(glyph); glyph = null }
+  }
+  if (glyph != null) parts.push(glyph)
+  return [2, 3].some((back) => parts.length > back && parts[parts.length - back] > top + (bottom - top) * 0.6)
+}
+
+/** Whether a line is drawn across this part of the page. */
+function ruled({ width, height, dark }, [x0, y0, x1, y1]) {
+  const left = Math.floor(x0 * width), right = Math.ceil(x1 * width)
+  for (let y = Math.floor(y0 * height); y <= Math.ceil(y1 * height); y++) {
+    let n = 0
+    for (let x = left; x < right; x++) n += dark[y * width + x]
+    if (n > (right - left) * 0.8) return true
+  }
+  return false
+}
+
+/** The headings over a row of amounts: the first line of print with a word over every one of them. */
+function headings(ink, [x0, , x1], amounts, before) {
+  const left = amounts[0][0] - 0.03
+  const over = ([a, b]) => amounts.some(([c, d]) => Math.abs(b - d) < 0.012 || Math.abs(a + b - c - d) < 0.02)
+  let figures = false
+  const line = printed(ink, 'y', [left, 0, x1, before], 0.001).find(([top, bottom]) => {
+    if (bottom - top > 0.03) return false
+    const words = printed(ink, 'x', [left, top, x1, bottom], 0.005).filter(([a, b]) => b - a > 0.004)
+    const above = words.filter(over)
+    if (above.length < Math.max(2, amounts.length - 1) || above.length < words.length - 1) return false
+    figures = above.filter((found) => isAmount(ink, found, [top, bottom])).length > above.length / 2
+    return true
+  })
+  if (!line || figures) return null // the first thing over the amounts is an amount: this page has no headings
+  // Headings can stand on several lines, in a frame or between two rules: take the block the line is in.
+  const block = printed(ink, 'y', [x0, 0, x1, before], 0.006).find(([top, bottom]) => top <= line[0] + 0.001 && bottom >= line[1] - 0.001)
+  if (!block) return null
+  const next = printed(ink, 'y', [x0, block[1] + 0.0004, x1, before], 0.001)[0] // PAID, under TOTAL
+  const foot = next && next[0] - block[1] < 0.009 && !isAmount(ink, amounts.at(-1), next) ? next[1] : block[1]
+  // CLAIMANT, CLAIM NUMBER, LOSS DATE over one another: up to the frame or the rule that closes the headings.
+  let head = block[0]
+  for (const [top, bottom] of printed(ink, 'y', [x0, 0, x1, block[0] - 0.0004], 0.001).reverse().slice(0, 3)) {
+    if (head - bottom > 0.012 || bottom - top < 0.004 || ruled(ink, [x0, bottom, x1, head])) break
+    head = top
+  }
+  return [Math.max(0, head - 0.004), Math.min(before, foot + 0.004)]
+}
+
+/** The page folded so that it can be read beside the work: the claim numbers and every money column, the
+    headings, and as many rows around the one in question as there is room for. Nothing printed is cut through.
+    `room` is { width, height } in pixels. Answers { columns, bands }, as fractions of the page. */
+export function closeUp(ink, box, cell, aspect, room) {
   const [x0, y0, x1, y1] = box
-  const deep = aspect > 1 ? 0.15 : 0.085 // of the page's height: about four rows
-  const middle = ([from, to]) => (from + to) / 2
-  const rows = blanks(ink, 'y', [x0, Math.max(0, y1 - deep - 0.03), x1, Math.min(1, y1 + 0.03)])
-  const below = rows.find(([, to]) => to > y1 - 0.002)
-  const bottom = below ? Math.min(Math.max(below[0], y1) + 0.004, Math.max(middle(below), y1)) : y1
-  const above = rows.filter(([from, to]) => to < y0 + 0.004 && to - from > 0.002 && middle([from, to]) >= bottom - deep)
-  const between = above.find(([from, to]) => to - from > 0.007) || above[0] // between two rows, not between the lines of one
-  const top = between ? Math.max(middle(between), between[1] - 0.012) : Math.max(0, y0 - 0.004)
-  const band = [Math.max(0, x0 - 0.01), top, Math.min(1, x1 + 0.01), bottom]
-  const gaps = blanks(ink, 'x', band)
-  const edge = Math.max(0, x0 - 0.006)
-  if (!cell) return { y: top, ht: bottom - top, left: { x: edge, w: Math.min(1, x1 + 0.006) - edge }, right: null }
-  const reach = gaps.filter(([from, to]) => from > x0 + 0.05 && from < x0 + (aspect > 1 ? 0.26 : 0.32) * (tight ? 0.65 : 1) && to < cell[0] + 0.01)
-  const wide = reach.filter(([from, to]) => to - from > 0.009)
-  const cut = (wide.length ? wide : reach).at(-1)
-  // The gap just left of the widest amount in the column; the gaps inside an amount are far narrower.
-  const before = gaps.filter(([from, to]) => to - from > 0.006 && to < cell[2] - 0.008 && to > cell[0] - 0.06).at(-1)
-  const from = before ? Math.max(before[0] + 0.002, before[1] - 0.012) : cell[0] - 0.004
-  const end = Math.min(1, cell[2] + 0.01)
-  const stop = cut ? Math.min(middle(cut), cut[0] + 0.012) : null
-  if (stop == null || stop >= from) return { y: top, ht: bottom - top, left: { x: edge, w: end - edge }, right: null }
-  return { y: top, ht: bottom - top, left: { x: edge, w: stop - edge }, right: { x: from, w: end - from } }
+  const GAP = 6
+  const edge = Math.max(0, x0 - 0.008)
+  const end = Math.min(1, (cell ? Math.max(cell[2], x1) : x1) + 0.008)
+  const one = cell || [x0, y0, x1, y1]
+
+  // The amounts on the row, from the marked one leftwards.
+  const inset = (one[3] - one[1]) / 4 // clear of a rule drawn close above or below
+  const words = printed(ink, 'x', [x0, one[1] + inset, x1, one[3] - inset], 0.005).filter(([a, b]) => b - a > 0.004)
+  const at = words.findIndex(([a, b]) => b > one[0] + 0.002 && a < one[2])
+  let amounts = at < 0 || !cell ? [] : words.slice(at)
+  if (amounts.length) {
+    const size = Math.max(0.07, 1.6 * (amounts[0][1] - amounts[0][0]))
+    for (let i = at - 1; i >= 0 && amounts.length < 4; i--) {
+      if (words[i][1] - words[i][0] > size || amounts[0][0] - words[i][1] > 0.09) break
+      amounts = [words[i], ...amounts]
+    }
+  }
+  const head = amounts.length ? headings(ink, box, amounts, y0) : null
+  const FINE = 620 // pixels for the width of a page: below this a carrier's eight-point print is not readable
+  const narrow = (from) => from - 0.012
+  const least = 0.095 // a claim number
+  while (amounts.length > 1 && room.width / (least + end - narrow(amounts[0][0])) < FINE && amounts[0][1] < one[0]) amounts = amounts.slice(1)
+
+  // Two rows, not two lines of one: a record can stand on several lines with its amounts on the last.
+  const top = head ? head[1] : Math.max(0, y0 - 0.3)
+  const lines = printed(ink, 'y', [x0, top, x1, y1], 0.001).length
+  const paid = printed(ink, 'y', [one[0], top, one[2], y1], 0.001).length
+  const inside = blanks(ink, 'y', [x0, top, x1, y1]).map(([a, b]) => b - a).filter((gap) => gap > 0.002)
+  const between = lines > 2.5 * paid && inside.length ? Math.max(0.003, 1.8 * Math.min(...inside)) : 0.003
+  const rows = blanks(ink, 'y', [x0, 0, x1, 1]).filter(([a, b]) => b - a > between)
+
+  /** Where the page can be parted from top to bottom without going through a word in these bands. */
+  const parted = (bands) => bands.map(({ y, ht }) => blanks(ink, 'x', [edge, y, end, y + ht])).reduce((found, more) => found.flatMap(([a, b]) => more.map(([c, d]) => [Math.max(a, c), Math.min(b, d)])).filter(([a, b]) => b > a)).filter(([a, b]) => b - a > 0.0036)
+  function across(gaps) {
+    const all = [{ x: edge, w: end - edge }]
+    if (!amounts.length) return all
+    const before = gaps.filter(([, to]) => to <= amounts[0][0] + 0.003 && to > amounts[0][0] - 0.05).at(-1)
+    const from = before ? Math.max((before[0] + before[1]) / 2, before[1] - 0.012) : narrow(amounts[0][0])
+    const spare = Math.max(least, Math.min(0.3, room.width / 920 - (end - from)))
+    const cuts = gaps.filter(([a, b]) => a > x0 + 0.05 && b < from + 0.001)
+    const cut = cuts.filter(([a]) => a + 0.008 - edge <= spare).at(-1) || cuts[0]
+    const stop = cut ? Math.min((cut[0] + cut[1]) / 2, cut[0] + 0.01) : null
+    return stop != null && stop < from ? [{ x: edge, w: stop - edge }, { x: from, w: end - from }] : all
+  }
+  const scaleOf = (columns) => (room.width - GAP * (columns.length - 1)) / columns.reduce((sum, column) => sum + column.w, 0)
+  function down(columns) {
+    const deep = (px) => (px * aspect) / scaleOf(columns) // pixels down the screen, as a fraction of the page's height
+    const cutBelow = ([a, b]) => Math.min((a + b) / 2, a + 0.012)
+    const cutAbove = ([a, b]) => Math.max((a + b) / 2, b - 0.012)
+    const above = rows.filter((gap) => cutAbove(gap) < y0 + 0.003 && gap[1] > (head ? head[1] : 0) + 0.002)
+    const below = rows.filter(([a]) => a > y1 - 0.003)
+    let up = above.length - 1
+    let next = 0
+    let from = up >= 0 ? cutAbove(above[up]) : Math.max(0, y0 - 0.004)
+    let to = below.length ? cutBelow(below[0]) : Math.min(1, y1 + 0.004)
+    const free = deep(room.height) - (head ? head[1] - head[0] + deep(GAP) : 0)
+    for (let more = true; more;) {
+      more = false
+      if (up > 0 && to - cutAbove(above[up - 1]) <= free) { up -= 1; from = cutAbove(above[up]); more = true }
+      // A long blank ends the table: what follows it is the foot of the page.
+      if (next < below.length - 1 && below[next][1] - below[next][0] < 0.06 && cutBelow(below[next + 1]) - from <= free) { next += 1; to = cutBelow(below[next]); more = true }
+    }
+    // Down to the headings: the fold between them is not needed.
+    if (head && up === 0) return [{ y: head[0], ht: to - head[0] }]
+    return [...(head ? [{ y: head[0], ht: head[1] - head[0] }] : []), { y: from, ht: to - from }]
+  }
+  const first = across(parted([{ y: head ? head[0] : Math.max(0, y0 - 0.05), ht: y1 - (head ? head[0] : Math.max(0, y0 - 0.05)) }]))
+  // Only what is shown has to stay whole, so another look can fold more away and draw the rest larger.
+  let bands = down(first)
+  for (let tries = 0; tries < 4; tries++) {
+    const columns = across(parted(bands))
+    if (scaleOf(columns) < scaleOf(first)) break
+    const next = down(columns)
+    if (next.every(({ y, ht }) => bands.some((band) => y >= band.y - 0.0001 && y + ht <= band.y + band.ht + 0.0001))) return { columns, bands: next }
+    bands = [...bands, ...next]
+  }
+  return { columns: first, bands: down(first) }
 }
 
 const reduced = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -326,9 +484,14 @@ export function mount(root, data, send) {
   let hoverTimer = 0
   let focusNext = null
   let stopAdding = null
+  let settling = false
+  let fetching = null // the page being fetched for the stack while nobody waits for it
+  let revealed = '' // what was last scrolled to, so that an answer about something else does not move the page
+  const refusedPages = new Set()
+  let held = -1 // where this file last scrolled the pages to: only a person's own scrolling renames the page
 
   const ui = {
-    tab: 'history', doc: null, pick: null, proof: null, asking: false, big: false, zoom: 1, size: 'wide',
+    tab: 'history', doc: null, pick: null, proof: null, asking: false, page: 0, big: false, zoom: 1, size: 'wide', room: null,
     edit: null, premium: {}, waiting: [], error: null, notice: null, exporting: false, redact: false, copied: null, dating: false,
     off: new Set(), open: new Set(), filter: { line: '', year: '', open: false, large: false, row: '' }, active: null,
     asked: null, blank: null, message: null, subject: null,
@@ -367,11 +530,12 @@ export function mount(root, data, send) {
     const owner = documentOf(pick.document_id)
     if (owner && (pick.keepTape !== true)) ui.doc = owner.id
     const known = proofs.get(keyOf(pick))
-    if (known && !force) { ui.proof = known; ui.asking = false }
+    if (known && !force) { ui.proof = known; ui.page = known.page; ui.asking = false }
     else {
       const claim = claimOf(pick.document_id, pick.row_id)
       const page = pick.page || (claim && claim.page) || (pick.total && owner && owner.tie && owner.tie.page)
       const image = page && pages.get(`${pick.document_id}|${page}`)
+      if (page) ui.page = page
       ui.proof = image ? { document_id: pick.document_id, page, pages: owner && owner.pages, image, box: null, cell_box: null, partial: true } : null
       ui.asking = true
       if (pick.row_id) emit({ type: 'evidence', document_id: pick.document_id, row_id: pick.row_id, field: pick.field })
@@ -379,12 +543,20 @@ export function mount(root, data, send) {
       else emit({ type: 'evidence', document_id: pick.document_id, page: pick.page || 1 })
     }
     if (ui.size === 'narrow' && !quiet) ui.big = true
+    revealed = ''
     render()
-    revealMark()
+    reveal()
   }
 
   function takeProof(proof) {
     if (!proof || !proof.document_id) return
+    if (fetching && !proof.row_id && !proof.field && proof.document_id === fetching.document_id && proof.page === fetching.page) {
+      const wanted = [ui.asking && ui.pick && !ui.pick.row_id && !ui.pick.total && ui.pick, bare].some((item) => item && item.document_id === proof.document_id && item.page === proof.page)
+      fetching = null
+      if (proof.image) pages.set(`${proof.document_id}|${proof.page}`, proof.image)
+      else refusedPages.add(`${proof.document_id}|${proof.page}`)
+      if (!wanted) return
+    }
     const stamp = [proof.document_id, proof.row_id, proof.field, proof.page, proof.note, (proof.image || '').length].join('|')
     if (stamp === lastProof && !ui.asking) return // the same answer sent twice
     lastProof = stamp
@@ -402,6 +574,7 @@ export function mount(root, data, send) {
     if (same) {
       proofs.set(keyOf(ui.pick), proof)
       ui.proof = proof
+      ui.page = proof.page || ui.page
       ui.asking = false
       const owner = documentOf(proof.document_id)
       if (!proof.image && !proof.page && ui.pick.total && owner && owner.pages) {
@@ -410,19 +583,81 @@ export function mount(root, data, send) {
       }
     } else if (bare && !proof.row_id && proof.image && proof.document_id === bare.document_id && proof.page === bare.page && ui.pick.total && ui.pick.document_id === bare.document_id) {
       ui.proof = { ...proof, note: bare.note }
+      ui.page = proof.page
       bare = null
     }
   }
 
-  /** Bring the marked row, and its line on the tape, into view. The sheet has its height before its image arrives. */
-  function revealMark() {
+  /** Bring the marked row, or else its page, and its line on the tape, into view. Pages have their height before their images arrive. */
+  function reveal() {
+    const key = [keyOf(ui.pick), ui.proof && !ui.proof.partial && ui.proof.page, ui.proof && !!ui.proof.box, ui.big, ui.zoom, ui.size].join()
+    if (key === revealed) return
+    revealed = key
     const center = (frame, el) => {
       if (!frame || !el || !el.offsetParent) return
-      const top = el.getBoundingClientRect().top - frame.getBoundingClientRect().top + frame.scrollTop
-      if (top < frame.scrollTop || top + el.offsetHeight > frame.scrollTop + frame.clientHeight) frame.scrollTop = top - (frame.clientHeight - el.offsetHeight) / 2
+      const at = el.getBoundingClientRect().top - frame.getBoundingClientRect().top
+      if (at < 12 || at + el.offsetHeight > frame.clientHeight - 12) frame.scrollTop += at - (frame.clientHeight - el.offsetHeight) / 2
     }
-    center(host.querySelector('.sheet-scroll'), host.querySelector('.sheet .row-mark'))
-    center(host.querySelector('.tape-lines'), host.querySelector('.tape-line.on'))
+    const mark = host.querySelector('.sheet .row-mark')
+    if (mark) center(host.querySelector('.sheet-scroll'), mark)
+    else if (ui.proof) toPage(ui.proof.page)
+    hold()
+    center(host.querySelector('.tape-lines'), host.querySelector('.tape-line.on') || (host.querySelector('.tape-line .wrong') || host).closest('.tape-line'))
+    fade()
+  }
+  /** The top of a page to the top of the desk. */
+  function toPage(page) {
+    const frame = host.querySelector('.sheet-scroll')
+    const sheet = frame && frame.querySelector(`[data-page="${page}"]`)
+    if (sheet && sheet.offsetParent) frame.scrollTop += sheet.getBoundingClientRect().top - frame.getBoundingClientRect().top
+  }
+  function hold() {
+    const frame = host.querySelector('.sheet-scroll')
+    held = frame ? frame.scrollTop : -1
+  }
+  function turn(by) {
+    ui.page += by
+    render()
+    toPage(ui.page)
+    hold()
+    around()
+  }
+  /** The page number follows the scrolling: it names the page that fills most of the desk. */
+  function follow(event) {
+    if (Math.abs(event.currentTarget.scrollTop - held) < 2) return
+    held = -1
+    const frame = event.currentTarget.getBoundingClientRect()
+    let most = 0
+    let page = ui.page
+    for (const sheet of event.currentTarget.querySelectorAll('.sheet')) {
+      const box = sheet.getBoundingClientRect()
+      const seen = Math.min(box.bottom, frame.bottom) - Math.max(box.top, frame.top)
+      if (seen > most + 1) { most = seen; page = Number(sheet.getAttribute('data-page')) }
+    }
+    if (page !== ui.page) { ui.page = page; render() }
+    around()
+  }
+  /** Fetch the pages next to the one in view, one at a time, so that the stack has no blanks and a click never waits long. */
+  function around() {
+    const proof = ui.proof
+    if (fetching || ui.asking || !proof || !proof.image || !host.querySelector('.sheets')) return
+    const page = [0, 1, -1, 2, -2].map((by) => ui.page + by).find((n) => n >= 1 && n <= (proof.pages || 1) && !pages.has(`${proof.document_id}|${n}`) && !refusedPages.has(`${proof.document_id}|${n}`))
+    if (!page) return
+    const next = { document_id: proof.document_id, page }
+    fetching = next
+    setTimeout(() => {
+      if (fetching !== next) return
+      if (ui.asking || !host.isConnected) { fetching = null; return } // somebody is waiting for a page: that one first
+      mine.add(++nonce)
+      send({ type: 'evidence', ...next, nonce })
+    }, 40)
+  }
+  /** The tape fades where there is more of it. */
+  function fade() {
+    const lines = host.querySelector('.tape-lines')
+    if (!lines) return
+    lines.classList.toggle('more-above', lines.scrollTop > 1)
+    lines.classList.toggle('more-below', lines.scrollTop + lines.clientHeight < lines.scrollHeight - 1)
   }
 
   const showClaim = (claim, field) => show({ document_id: claim.document_id, row_id: claim.row_id, field })
@@ -536,9 +771,9 @@ export function mount(root, data, send) {
     let next = null
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       const to = rows[at + (event.key === 'ArrowDown' ? 1 : -1)]
-      next = to && [...to.querySelectorAll('.fig')].find((el) => el.getAttribute('data-id').endsWith('|' + field))
+      next = to && [...to.querySelectorAll('.fig[data-id]')].find((el) => el.getAttribute('data-id').endsWith('|' + field))
     } else {
-      const figures = [...rows[at].querySelectorAll('.fig')]
+      const figures = [...rows[at].querySelectorAll('.fig[data-id]')]
       next = figures[figures.findIndex((el) => el.getAttribute('data-id') === id) + (event.key === 'ArrowRight' ? 1 : -1)]
     }
     if (!next) return
@@ -609,7 +844,7 @@ export function mount(root, data, send) {
     // Straight to the figure in question: type over it, or press Enter.
     const target = on ? host.querySelector('.tape-line.on .fig') || host.querySelector('.pane-close') : host.querySelector('[data-id="enlarge"]')
     if (target) target.focus()
-    revealMark()
+    reveal()
   }
   const close = () => emit({ type: 'close' })
   const provesFor = (cell) => (cell.document_ids || []).map(documentOf).filter(Boolean).find((item) => item.valued_at === cell.valued_at) || documentOf((cell.document_ids || [])[0])
@@ -631,22 +866,23 @@ export function mount(root, data, send) {
       if (cells.length && cells.every(([, cell]) => cell.state === 'current')) good.push(lineName(line))
       const missing = cells.filter(([, cell]) => cell.state === 'missing').map(([year]) => year.key).reverse()
       if (missing.length) gone.push(`${lineShort(line)} ${listed(missing)}`)
-      const stale = cells.filter(([, cell]) => cell.state === 'stale').length
-      if (stale) old.push(`${word(stale)} ${lineShort(line)} ${stale === 1 ? 'year is' : 'years are'} out of date`)
+      const stale = cells.filter(([, cell]) => cell.state === 'stale').map(([year]) => year.key).reverse()
+      if (stale.length) old.push(`${lineShort(line)} ${stale.length > 3 ? `for ${word(stale.length)} years` : listed(stale)}`)
       const failing = (view.documents || []).find((item) => item.line === line && fails(item))
       if (failing) wrong.push(`${lineName(line)} is ${unsigned(failing.tie.delta)} ${over(failing.tie) ? 'over' : 'short of'} the carrier\u2019s own total.`)
       else if (cells.some(([, cell]) => cell.state === 'review')) unsure.push(lineName(line))
     }
     if (unsure.length) wrong.push(`${sentence(listed(unsure))} still ${unsure.length === 1 ? 'needs' : 'need'} review.`)
     if (gone.length) gone.splice(0, gone.length, `${listed(gone)} ${gone.length === 1 && !/ and /.test(gone[0]) ? 'is' : 'are'} not in the file`)
-    const asks = [...gone, ...old]
+    if (old.length) old.splice(0, old.length, `${listed(old)} ${old.length === 1 && !/ and | years/.test(old[0]) ? 'is' : 'are'} not currently valued`)
+    const asks = [[gone[0], old[0]].filter(Boolean).join(', and ')].filter(Boolean)
     const span = years.length === 1 ? 'one policy year' : `${word(years.length)} policy years`
     if (!wrong.length && !asks.length) {
       const open = (view.attention || []).filter((item) => item.level !== 'watch').length
       return `${years.length === 1 ? 'The' : 'All'} ${span} ${years.length === 1 ? 'is' : 'are'} here, current, and ${years.length === 1 ? 'agrees' : 'agree'} with the carriers\u2019 own totals.${open ? ` ${sentence(word(open))} other ${open === 1 ? 'question is' : 'questions are'} still open.` : ''}`
     }
-    return [wrong.length > 0 && h('b', { key: 'wrong' }, `${wrong.join(' ')} `), asks.length > 0 && `${sentence(listed(asks))}. `,
-      good.length > 0 && `${sentence(listed(good.map((name, i) => (i ? name.toLowerCase() : name))))} ${good.length === 1 ? 'is' : 'are'} complete for ${years.length === 1 ? 'the' : 'all'} ${span}.`]
+    return [wrong.length > 0 && h('b', { key: 'wrong' }, `${wrong.join(' ')} `), asks.length > 0 && `${sentence(asks[0])}. `,
+      !wrong.length && good.length > 0 && `${sentence(listed(good.map((name, i) => (i ? name.toLowerCase() : name))))} ${good.length === 1 ? 'is' : 'are'} complete for ${years.length === 1 ? 'the' : 'all'} ${span}.`]
   }
   const over = (tie) => cents(tie.extracted) > cents(tie.printed)
 
@@ -749,6 +985,11 @@ export function mount(root, data, send) {
       return claim && claim.line === line && String(claim.year) === year.key
     })
   }
+  /** By how much a line is out, over its heading. */
+  function offBy(line) {
+    const failing = (view.documents || []).filter((item) => item.line === line && fails(item))
+    return failing.length > 1 ? `${sentence(word(failing.length))} runs do not agree` : `${over(failing[0].tie) ? 'Over' : 'Short'} by ${unsigned(failing[0].tie.delta)}`
+  }
   const lineOff = (line) => (view.documents || []).some((item) => item.line === line && fails(item))
   const inForce = (cell) => (cell && cell.in_force ? `In force${cell.months != null ? `, ${count(cell.months, 'month')}` : ''}` : null)
   /** What the whole year is, said once beside it when every line would say the same. */
@@ -773,16 +1014,15 @@ export function mount(root, data, send) {
     const mismatch = wrong && owner && mismatchOf(owner.id)
     const note = (key, text, cls = '') => h('div', { key, class: `ln small ${cls}` }, text)
     const running = inForce(cell)
-    return h('td', { key: line, class: `cell ${cell.state}${cellWaits(cell) ? ' wait' : ''}`, title: cell.note },
+    return h('td', { key: line, class: `cell ${cell.state}${off ? ' unsure' : ''}${cellWaits(cell) ? ' wait' : ''}`, title: off && !wrong ? 'Not confirmed: this run does not agree with its carrier\u2019s total' : cell.note },
       h('div', { class: 'ln' }, h('button', {
         type: 'button', class: `fig num total${wrong ? ' wrong' : ''}`, 'aria-label': `${name} total incurred ${money(cell.incurred) || 'not printed'}${wrong ? ', does not agree' : off ? ', not confirmed' : ''}, show the carrier\u2019s page`,
         onclick: () => (mismatch && mismatch.claim_row_id ? openProof(mismatch) : owner && show({ document_id: owner.id, total: true, field: (owner.tie && owner.tie.field) || 'incurred_total' })),
       }, wrong && cross(), money(cell.incurred) || absent())),
       cell.state === 'stale' && note('age', `${cell.age_days} days old`, 'strong'),
       cell.state === 'review' && !off && note('review', cell.valued_at ? 'Needs review' : 'No valuation date', 'strong'),
-      off && !wrong && note('off', 'not confirmed'),
       h('div', { key: 'n', class: 'ln small' }, cell.claims != null && h('button', { type: 'button', class: 'link quiet', onclick: () => seeClaims({ line, year: year.key }) }, cell.claims ? `${count(cell.claims, 'claim')}${cell.open ? `, ${cell.open} open` : ''}` : 'No claims')),
-      cell.dropped_count > 0 && note('gone', cell.dropped_incurred != null ? `Includes ${whole(cell.dropped_incurred)} not on the latest run` : `${count(cell.dropped_count, 'claim')} not on the latest run`, 'fold'),
+      cell.dropped_count > 0 && note('gone', `${cell.dropped_count} no longer listed`),
       cell.corrected > 0 && note('fixed', `${cell.corrected} corrected`, 'blue'),
       running && !yearInForce(year) && note('force', running),
       ((cell.terms || []).length > 1 ? cell.terms : [cell]).map((term, i, all) => premium(term, all.length > 1 ? `${name}, ${term.carrier || 'term'} from ${date(term.start)}` : name)))
@@ -792,12 +1032,15 @@ export function mount(root, data, send) {
     const draft = ui.premium[term.term_key]
     // A term still running has part of its losses against all of its premium: no ratio until it is over.
     const ratio = !term.in_force && term.loss_ratio != null
+    const text = draft !== undefined ? draft : whole(term.premium)
+    // As wide as what is in it: a figure is 0.6em, a comma or a point 0.222em, and "Add premium" 6.3em.
+    const width = (value) => `--w:${value ? ((value.length - (value.match(/[,.]/g) || []).length) * 0.6 + (value.match(/[,.]/g) || []).length * 0.23 + 0.15).toFixed(2) : 6.35}em`
     return h('div', { key: 'p' + term.term_key, class: `ln small premium${priced.has(term.term_key) ? ' typed' : ''}`, title: `${name} premium` },
       ratio ? h('span', { key: 'r', class: 'ratio' }, `${term.loss_ratio}% of `) : term.premium != null && h('span', { key: 'r', class: 'ratio' }, 'Premium '),
       h('input', {
         key: 'in', type: 'text', inputmode: 'decimal', autocomplete: 'off', placeholder: 'Add premium', 'aria-label': `${name} premium`,
-        value: draft !== undefined ? draft : whole(term.premium), size: '9',
-        oninput: (event) => { ui.premium[term.term_key] = event.target.value },
+        value: text, style: width(text),
+        oninput: (event) => { ui.premium[term.term_key] = event.target.value; event.target.setAttribute('style', width(event.target.value)) },
         onfocus: (event) => event.target.select(),
         onblur: () => savePremium(term),
         onkeydown: (event) => {
@@ -816,22 +1059,33 @@ export function mount(root, data, send) {
     const wait = ui.waiting.some((item) => item.all || item.doc || item.term) ? ' wait' : ''
     const said = (total) => String((total && total.note) || '').split(/(?<=\.)\s+/).filter(Boolean)
     const shared = said(byLine[lines[0]]).filter((note) => lines.every((line) => said(byLine[line]).includes(note)))
-    const settled = !(view.documents || []).some(fails)
     const ratioed = lines.some((line) => (byLine[line] || {}).loss_ratio_expired != null)
-    const ended = (total, sum) => h('td', { key: sum ? 'all' : total.line, class: `cell${sum ? ' sum' : ''}${wait}` },
+    const settled = !(view.documents || []).some(fails)
+    const states = (view.years || []).flatMap((year) => Object.values(year.cells || {}))
+    // Final: nothing missing, out of date, under review or no longer listed. Only then does the total carry the double rule.
+    const final = account.totals_final ?? (settled && states.every((cell) => ['current', 'not_expected'].includes(cell.state) && !cell.dropped_count))
+    const unsure = (line) => ((byLine[line] || {}).confirmed === false || lineOff(line) ? ' unsure' : '')
+    const anyUnsure = lines.some(unsure) ? ' unsure' : ''
+    // Lighter figures are not confirmed; a screen reader is told in words.
+    const told = (flag) => flag && h('span', { key: 'told', class: 'vh' }, ', not confirmed')
+    // Its column already names the line.
+    const plain = (note, line) => note.replace(/\.$/, '').replace(`${lineShort(line)} `, '').replace('in the file', 'in file')
+    const ended = (total, sum) => h('td', { key: sum ? 'all' : total.line, class: `cell${sum ? ' sum' + anyUnsure : unsure(total.line)}${wait}` },
       total.incurred_expired == null ? h('div', { class: 'ln' }, absent('no premium yet')) : [
-        h('div', { key: 'i', class: 'ln' }, h('span', { class: 'num total' }, money(total.incurred_expired))),
-        h('div', { key: 'r', class: `ln small${sum ? '' : ' result'}` }, total.loss_ratio_expired != null && [h('b', null, `${total.loss_ratio_expired}%`), ` of ${whole(total.premium_expired)}`]),
-        sum && h('div', { key: 'ref', class: 'ln small' }, 'for reference')],
-      !sum && said(total).filter((note) => !shared.includes(note)).map((note) => h('div', { key: note, class: 'ln small fold' }, /under review/.test(note) ? 'not confirmed' : note.replace(/\.$/, ''))))
+        h('div', { key: 'i', class: 'ln' }, h('span', { class: 'num total' }, money(total.incurred_expired), told(sum ? anyUnsure : unsure(total.line)))),
+        h('div', { key: 'r', class: `ln small${sum ? '' : ' result'}` }, total.loss_ratio_expired != null && [h('b', null, `${total.loss_ratio_expired}%`), ` of ${whole(total.premium_expired)}`])],
+      !sum && said(total).filter((note) => !shared.includes(note) && !/under review/.test(note)).map((note) => h('div', { key: note, class: 'ln small fold' }, plain(note, total.line))))
+    const gone = account.latest_runs_incurred != null && cents(account.dropped_incurred) ? account : null
     return h('tfoot', null,
       view.line_totals && h('tr', { key: 'expired', class: 'expired' },
-        h('th', { scope: 'row' }, h('span', { class: 'y' }, 'Expired years'), h('span', { class: 'since' }, ratioed ? 'Loss ratio, incurred to premium, not developed' : 'Type a premium to see a loss ratio')),
+        h('th', { scope: 'row' }, h('span', { class: 'y' }, 'Expired years'), h('span', { class: 'since' }, ratioed ? 'Loss ratio, not developed' : 'Type a premium to see a loss ratio')),
         lines.map((line) => ended({ ...byLine[line], line })), many && ended(account, true)),
       h('tr', { key: 'all', class: 'every' },
         h('th', { scope: 'row' }, h('span', { class: 'y' }, 'All years')),
-        many && lines.map((line) => h('td', { key: line, class: `cell${wait}` }, h('div', { class: 'ln' }, h('span', { class: 'num total' }, money((byLine[line] || {}).incurred) || (view.line_totals ? absent('none') : null))))),
-        h('td', { key: 'sum', class: `cell${many ? ' sum' : ''}${wait}` }, h('div', { class: 'ln' }, h('span', { class: `num total${settled ? ' final' : ''}` }, money(metrics.incurred) || absent())))))
+        many && lines.map((line) => h('td', { key: line, class: `cell${unsure(line)}${wait}` }, h('div', { class: 'ln' }, h('span', { class: 'num total' }, money((byLine[line] || {}).incurred) || (view.line_totals ? absent('none') : null), told(unsure(line)))))),
+        h('td', { key: 'sum', class: `cell${many ? ' sum' : ''}${anyUnsure}${wait}` }, h('div', { class: 'ln' }, h('span', { class: `num total${final ? ' final' : ''}` }, money(metrics.incurred) || absent(), told(anyUnsure))))),
+      gone && h('tr', { key: 'gone', class: `latest${wait}` }, h('td', { colspan: String(lines.length + (many ? 2 : 1)), class: 'r' },
+        'Latest runs ', h('b', { class: 'num' }, money(gone.latest_runs_incurred)), ' + ', h('b', { class: 'num' }, money(gone.dropped_incurred)), ' no longer listed')))
   }
 
   function history() {
@@ -848,13 +1102,13 @@ export function mount(root, data, send) {
       h('table', { key: 'table', class: `history${lines.length === 1 ? ' single' : ''}` },
         h('caption', { class: 'vh' }, 'Total incurred, premium and loss ratio by policy year and line'),
         h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'yr' }, 'Policy year'),
-          lines.map((line) => h('th', { key: line, scope: 'col' }, lineName(line), lineOff(line) && h('span', { class: 'red' }, cross(), 'Does not agree'))),
+          lines.map((line) => h('th', { key: line, scope: 'col' }, lineName(line), lineOff(line) && h('span', { class: 'red' }, offBy(line)))),
           lines.length > 1 && h('th', { key: 'all', scope: 'col', class: 'sum' }, 'All lines'))),
         h('tbody', null, years.map((year) => h('tr', { key: year.key },
           h('th', { scope: 'row', class: 'yr' }, h('span', { class: 'y' }, year.label), h('span', { class: 'since' }, date(year.start) || 'date not printed'),
             yearInForce(year) && h('span', { key: 'force', class: 'since' }, yearInForce(year))),
           lines.map((line) => historyCell(year, line)),
-          lines.length > 1 && h('td', { key: 'all', class: `cell sum${anyWait && lines.some((line) => year.cells && year.cells[line] && cellWaits(year.cells[line])) ? ' wait' : ''}` },
+          lines.length > 1 && h('td', { key: 'all', class: `cell sum${lines.some((line) => lineOff(line) && ((year.cells || {})[line] || {}).state === 'review') ? ' unsure' : ''}${anyWait && lines.some((line) => year.cells && year.cells[line] && cellWaits(year.cells[line])) ? ' wait' : ''}` },
             h('div', { class: 'ln' }, h('span', { class: 'num total' }, money(year.incurred) || absent('nothing yet'))),
             h('div', { class: 'ln small' }, h('button', { type: 'button', class: 'link quiet', onclick: () => seeClaims({ year: year.key }) }, `${count(year.claims || 0, 'claim')}${year.open ? `, ${year.open} open` : ''}`)))))),
         totals(lines)),
@@ -865,6 +1119,8 @@ export function mount(root, data, send) {
   }
 
   /* -------------------------------------------------------- the large claims */
+
+  const movedBy = (delta) => [cents(delta) < 0 ? 'down ' : 'up ', h('b', null, unsigned(Number(delta).toFixed(2))), ' from ']
 
   function large() {
     const limit = (view.settings || {}).large_loss
@@ -886,23 +1142,22 @@ export function mount(root, data, send) {
             h('th', { scope: 'row' }, h('button', { type: 'button', class: 'fig', onclick: () => showClaim(claim, 'incurred_total') }, claim.number), h('span', { class: 'under' }, `${lineShort(claim.line)} ${claim.year || ''}`)),
             h('td', null, claim.description || absent()),
             h('td', null, statusName(claim.status)), amount(claim, 'paid_total'), amount(claim, 'reserve_total'), amount(claim, 'incurred_total')),
-          moved && h('tr', { key: 'more', class: 'past' }, h('td', { colspan: '6', class: 'r' }, whole(moved.from), arrow(), h('b', null, whole(moved.to)), ` since ${date(moved.since) || 'the earlier run'}`)))))) 
+          moved && h('tr', { key: 'more', class: 'past' }, h('td', { colspan: '6', class: 'r' }, movedBy(moved.delta ?? (cents(moved.to) - cents(moved.from)) / 100), h('b', null, money(moved.from)), ` at ${date(moved.since) || 'the earlier run'}`)))))) 
   }
 
   /* -------------------------------------------------------- the open questions */
 
+  /** What there is to do about a question: the figure that is out gets the button, everything else a link in its text. */
   function questionAction(item) {
     const claim = claimOf(item.document_id, item.claim_row_id)
-    const button = (label, act, strong) => h('button', { type: 'button', class: `btn${strong ? ' strong' : ''}`, onclick: act }, label)
-    if (item.kind === 'mismatch' || (item.kind === 'finding' && !claim && item.document_id)) return button(claim ? 'Check the figure' : 'Find the figure', () => { openProof(item); enlarge(true) }, true)
-    if (item.kind === 'finding' && claim) return button('Correct it', () => { ui.filter = { ...ui.filter, line: '', year: '', open: false, large: false, row: uid(claim) }; ui.tab = 'claims'; startEdit('claims', claim, FIELD[SHORT[item.field]] || 'incurred_total') }, true)
-    if (item.request_id) return button('Ask the broker', () => askFor(item.request_id))
+    const link = (label, act) => h('button', { key: 'act', type: 'button', class: 'link', onclick: act }, label)
+    if (item.kind === 'mismatch' || (item.kind === 'finding' && !claim && item.document_id && item.level === 'blocking')) return h('button', { type: 'button', class: 'btn strong', onclick: () => { openProof(item); enlarge(true) } }, claim ? 'Check the figure' : 'Find the figure')
+    if (item.kind === 'finding' && claim) return link('Correct it', () => { ui.filter = { ...ui.filter, line: '', year: '', open: false, large: false, row: uid(claim) }; ui.tab = 'claims'; startEdit('claims', claim, FIELD[SHORT[item.field]] || 'incurred_total') })
     if (item.kind === 'attachment') {
       const owner = (view.documents || []).find((d) => d.attachment_id === item.attachment_id) || documentOf(item.document_id)
-      return owner && button('Set aside', () => { emit({ type: 'aside', attachment_id: owner.attachment_id, aside: true }, { all: true }); render() })
+      return owner && link('Set aside', () => { emit({ type: 'aside', attachment_id: owner.attachment_id, aside: true }, { all: true }); render() })
     }
-    if (item.kind === 'development' && claim) return button('Compare', () => seeClaims({ row: uid(claim) }))
-    if (item.kind === 'identity' && item.document_id) return button('Open document', () => emit({ type: 'open_document', document_id: item.document_id }))
+    if (item.kind === 'identity' && item.document_id) return link('Open document', () => emit({ type: 'open_document', document_id: item.document_id }))
     return null
   }
   /** The same remark about several runs is one line that names them. */
@@ -924,30 +1179,33 @@ export function mount(root, data, send) {
 
   function questions() {
     const items = view.attention || []
+    const asks = (view.requests || []).length
+    const noted = view.notes || []
     return h('section', { key: 'questions', class: 'questions', 'aria-labelledby': 'll-questions' },
-      h('h2', { id: 'll-questions' }, items.length ? 'Open questions' : 'Nothing left to settle'),
+      h('div', { class: 'questions-head' }, h('h2', { id: 'll-questions' }, items.length ? 'Open questions' : 'Nothing left to settle'),
+        asks > 0 && h('button', { type: 'button', class: 'btn', onclick: () => go('request') }, `Write the broker request (${asks})`)),
       items.length === 0 && h('p', { class: 'clear' }, tick(), 'Every run agrees with its carrier\u2019s total, and every policy year is here and current.'),
-      h('ol', null, items.map((item) => {
-        const notes = item.findings || []
+      items.length > 0 && h('ol', null, items.map((item) => {
+        const checks = ['mismatch', 'finding'].includes(item.kind) ? item.findings || [] : []
         const open = ui.open.has(item.id)
-        const toggle = () => { open ? ui.open.delete(item.id) : ui.open.add(item.id); render() }
         const act = questionAction(item)
+        const button = act && act.props.class.startsWith('btn')
         return h('li', { key: item.id, class: 'q' },
           h('div', { class: 'q-text' },
-            h('h3', null, (item.kind === 'mismatch' || (item.kind === 'finding' && item.level === 'blocking')) && cross(), item.title),
-            h('p', null, item.detail, ' ',
-              hasProof(item) && h('button', { key: 'page', type: 'button', class: 'link', onclick: () => openProof(item) }, 'Show page'),
-              act && notes.length > 1 && [' ', h('button', { key: 'notes', type: 'button', class: 'link more', 'aria-expanded': String(open), onclick: toggle }, open ? 'Hide checks' : `All ${word(notes.length)} checks`)]),
-            open && h('ul', { key: 'list', class: 'notes' }, grouped(notes).map(([message, rule, files]) => h('li', { key: message }, message, h('span', { class: 'rule' }, ` ${[rule, !item.document_id && listed(files)].filter(Boolean).join(', ')}`))))),
-          h('div', { class: 'q-do' }, act || (notes.length > 0 && h('button', { type: 'button', class: 'btn', 'aria-expanded': String(open), onclick: toggle }, open ? 'Hide' : 'Read them'))))
-      })))
+            h('h3', null, (item.kind === 'mismatch' || (item.kind === 'finding' && item.level === 'blocking')) && cross(), curly(item.title)),
+            h('p', null, curly(item.detail),
+              hasProof(item) && [' ', h('button', { key: 'page', type: 'button', class: 'link', onclick: () => openProof(item) }, 'Show page')],
+              act && !button && [' ', act],
+              checks.length > 1 && [' ', h('button', { key: 'notes', type: 'button', class: 'link', 'aria-expanded': String(open), onclick: () => { open ? ui.open.delete(item.id) : ui.open.add(item.id); render() } }, open ? 'Hide checks' : `All ${word(checks.length)} checks`)]),
+            open && h('ul', { key: 'list', class: 'notes' }, grouped(checks).map(([message, rule, files]) => h('li', { key: message }, message, h('span', { class: 'rule' }, ` ${[rule, !item.document_id && listed(files)].filter(Boolean).join(', ')}`))))),
+          button && h('div', { class: 'q-do' }, act))
+      })),
+      noted.length > 0 && h('ul', { key: 'noted', class: 'noted', 'aria-label': 'Also noted' }, noted.map((note, i) => h('li', { key: `${i}` }, note.text, note.rule && h('span', { class: 'rule' }, ` ${note.rule}`)))))
   }
 
   /* -------------------------------------------------------------- the claims */
 
-  const ALL_COLUMNS = [['number', 'Claim'], ['date_of_loss', 'Loss date'], ['description', 'Description'], ['status', 'Status'], ['paid', 'Paid'], ['reserve', 'Reserve'], ['recovery', 'Recovered'], ['incurred', 'Incurred']]
-  // Recoveries are in the arithmetic (paid + reserve - recovered), so the column appears as soon as one is printed.
-  const columns = (rows) => (rows.some((claim) => cents(claim.recovery)) ? ALL_COLUMNS : ALL_COLUMNS.filter(([name]) => name !== 'recovery'))
+  const COLUMNS = [['number', 'Claim'], ['date_of_loss', 'Loss date'], ['description', 'Description'], ['status', 'Status'], ['paid', 'Paid'], ['reserve', 'Reserve'], ['incurred', 'Incurred']]
   /** Claims under the line and year they sit in, in the order of the loss history. */
   function grouping(rows) {
     const found = new Map()
@@ -972,7 +1230,6 @@ export function mount(root, data, send) {
     if (!all.length) return h('p', { key: 'none', class: 'empty' }, 'No claims were read from these files.')
     const groups = grouping(shownClaims())
     const rows = groups.flatMap((group) => group.rows)
-    const COLUMNS = columns(rows)
     const said = new Map()
     for (const claim of rows) if (claim.note) said.set(claim.note, (said.get(claim.note) || 0) + 1)
     const common = [...said].filter(([, n]) => n > 2)
@@ -997,11 +1254,11 @@ export function mount(root, data, send) {
         h('caption', { class: 'vh' }, 'Claims'),
         h('colgroup', null, COLUMNS.map(([name]) => h('col', { class: `c-${name}` }))),
         h('thead', null, h('tr', null, COLUMNS.map(([name, label]) => h('th', { scope: 'col', class: MONEY.has(FIELD[name]) ? 'r' : null }, label)))),
-        groups.map((group) => [groupRow(group, COLUMNS), group.rows.map((claim, i) => claimRows(claim, COLUMNS, i % 2 === 0, common.every(([note]) => note !== claim.note)))]))]
+        groups.map((group) => [groupRow(group), group.rows.map((claim, i) => claimRows(claim, i % 2 === 0, common.every(([note]) => note !== claim.note)))]))]
   }
 
   /** A line and year, with what its claims add to: the same figure as its cell in the loss history. */
-  function groupRow(group, COLUMNS) {
+  function groupRow(group) {
     const year = (view.years || []).find((item) => item.key === String(group.year))
     const every = (view.claims || []).filter((claim) => claim.line === group.line && claim.year === group.year).length
     const sum = (name) => {
@@ -1010,28 +1267,30 @@ export function mount(root, data, send) {
         known.length > 0 && known.length < group.rows.length && h('span', { class: 'under' }, `${group.rows.length - known.length} not printed`))
     }
     const amounts = COLUMNS.filter(([name]) => MONEY.has(FIELD[name]))
+    const back = group.rows.reduce((total, claim) => total + cents(claim.recovery), 0) // paid + reserve - recovered = incurred
     return h('tbody', { key: `group ${group.key}`, class: `group${group.rows.some((claim) => docWaits(claim.document_id)) ? ' wait' : ''}` }, h('tr', null,
       h('th', { scope: 'rowgroup', colspan: String(COLUMNS.length - amounts.length) }, `${lineName(group.line)} ${year ? year.label : group.year || 'year not known'}`,
-        h('span', { class: 'n' }, group.rows.length === every ? count(every, 'claim') : `${group.rows.length} of ${count(every, 'claim')}`)),
+        h('span', { class: 'n' }, group.rows.length === every ? count(every, 'claim') : `${group.rows.length} of ${count(every, 'claim')}`, back !== 0 && `, less ${fromCents(back)} recovered`)),
       amounts.map(([name]) => sum(name))))
   }
 
-  function claimRows(claim, COLUMNS, band, own) {
-    const past = claim.development == null || cents(claim.development) === 0 ? [] : claim.history || []
+  function claimRows(claim, band, own) {
+    const from = claim.development == null || cents(claim.development) === 0 ? null : (claim.history || []).find((point) => cents(point.incurred) === cents(claim.incurred) - cents(claim.development))
     const wait = docWaits(claim.document_id)
     const edits = Object.keys(claim.edits || {})
-    return h('tbody', { key: uid(claim), class: `claim${band ? ' band' : ''}${claim.dropped ? ' dropped' : ''}` },
-      h('tr', { 'data-row': `claims|${uid(claim)}` }, COLUMNS.map(([name]) => {
+    const undoing = (field) => edits.includes(field) && !wait && h('button', { type: 'button', class: 'link quiet undo', 'aria-label': `Put back the ${FIELD_NAME[field]} we read for ${claim.number}`, onclick: () => undo(claim, field) }, 'Undo')
+    const back = cents(claim.recovery) !== 0 || edits.includes('recovery_total')
+    const said = own && claim.note
+    return h('tbody', { key: uid(claim), class: `claim${band ? ' band' : ''}${claim.dropped ? ' dropped' : ''}`, 'data-row': `claims|${uid(claim)}` },
+      h('tr', null, COLUMNS.map(([name]) => {
         const field = FIELD[name]
         const cell = figure('claims', claim, field)
-        if (name === 'number') return h('th', { scope: 'row' }, cell)
-        return h('td', { class: MONEY.has(field) ? 'r' : null }, cell,
-          edits.includes(field) && !wait && h('button', { type: 'button', class: 'link quiet undo', 'aria-label': `Put back the ${FIELD_NAME[field]} we read for ${claim.number}`, onclick: () => undo(claim, field) }, 'Undo'))
+        return name === 'number' ? h('th', { scope: 'row' }, cell) : h('td', { class: MONEY.has(field) ? 'r' : null }, cell, undoing(field))
       })),
-      past.length > 1 && h('tr', { key: 'past', class: 'past' }, h('td', { colspan: String(COLUMNS.length), class: 'r' },
-        past.map((point, i) => [i > 0 && arrow(), h('button', { type: 'button', class: 'fig', onclick: () => pastProof(claim, point) }, h('b', null, money(point.incurred) || absent()), ` at ${date(point.valued_at) || 'a date not printed'}`)]),
-        `, ${cents(claim.development) < 0 ? 'down' : 'up'} `, h('b', null, unsigned(claim.development)))),
-      own && claim.note && h('tr', { key: 'note', class: 'past' }, h('td', { colspan: String(COLUMNS.length) }, h('span', { class: 'note' }, claim.note))))
+      (from || back || said) && h('tr', { key: 'more', class: 'past' }, h('td', { colspan: String(COLUMNS.length) }, h('div', { class: 'past-line' },
+        h('span', { key: 'said' }, said || null),
+        h('span', { key: 'moved', class: 'moved' }, back && ['less ', figure('claims', claim, 'recovery_total'), ' recovered', undoing('recovery_total')], back && from && ', ',
+          from && [movedBy(claim.development), h('button', { key: 'then', type: 'button', class: 'fig then', onclick: () => pastProof(claim, from) }, h('b', null, money(from.incurred)), ` at ${date(from.valued_at) || 'a date not printed'}`)])))))
   }
   function pastProof(claim, point) {
     const twin = (view.claims || []).find((item) => item.document_id === point.document_id && item.number === claim.number)
@@ -1047,18 +1306,17 @@ export function mount(root, data, send) {
     if (!item.basis) return null
     const { alae, deductible } = item.basis
     const known = (value) => value && value !== 'not stated'
-    if (!known(alae) && !known(deductible)) return 'ALAE and deductible treatment not stated.'
-    return `${known(alae) ? `ALAE ${alae}` : 'ALAE not stated'}, ${known(deductible) ? `${deductible} of deductible` : 'deductible not stated'}.`
+    const said = [known(alae) && (alae === 'paid expense included' ? 'Total paid includes expense' : `ALAE ${alae}`), known(deductible) && `${deductible} of deductible`].filter(Boolean)
+    return said.length ? `${sentence(said.join(', '))}.` : null
   }
   function documents() {
     const items = view.documents || []
     if (!items.length) return h('p', { key: 'none', class: 'empty' }, 'No files yet.')
     const read = items.filter((item) => item.tie || item.claims)
     const rest = items.filter((item) => !read.includes(item))
-    const said = new Set(read.map(basis))
-    const same = read.length > 1 && said.size === 1 ? basis(read[0]) : null // the same for every run: said once
+    const silent = read.filter((item) => item.basis && Object.values({ a: item.basis.alae, d: item.basis.deductible }).includes('not stated')).length
     return [
-      h('p', { key: 'sent', class: 'counted' }, sentBy(), same && ` Every run: ${same.replace(/^(?!ALAE)[A-Z]/, (letter) => letter.toLowerCase())}`),
+      h('p', { key: 'sent', class: 'counted' }, sentBy(), silent > 0 && ' ALAE and deductible basis shown where stated.'),
       read.length > 0 && h('table', { key: 'ties', class: 'ties' },
         h('caption', { class: 'vh' }, 'Each run, added up against its carrier\u2019s printed total'),
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Loss run'), h('th', { scope: 'col', class: 'r' }, 'We add'), h('th', { scope: 'col', class: 'r' }, 'Carrier prints'), h('th', { scope: 'col', class: 'r' }, 'Difference'), h('th', { scope: 'col', class: 'mark' }, h('span', { class: 'vh' }, 'Result')))),
@@ -1067,10 +1325,10 @@ export function mount(root, data, send) {
           const checked = tie.printed != null
           return h('tr', { key: item.id, class: docWaits(item.id) ? 'wait' : null, 'aria-current': ui.doc === item.id ? 'true' : null },
             h('th', { scope: 'row' },
-              h('button', { type: 'button', class: 'link strong', onclick: () => (checked ? show({ document_id: item.id, total: true, field: tie.field }) : show({ document_id: item.id, page: 1 })) }, `${lineName(item.line)}, ${item.carrier || 'carrier not printed'}`),
+              h('button', { type: 'button', class: 'link strong', onclick: () => (checked ? show({ document_id: item.id, total: true, field: tie.field }) : show({ document_id: item.id, page: 1 })) }, `${lineShort(item.line) || 'Line not known'}, ${item.carrier || 'carrier not printed'}`),
               h('span', { class: 'under' }, item.filename),
-              h('span', { class: 'under' }, `${count(item.claims || 0, 'claim')}. `, item.valued_at ? `Valued ${date(item.valued_at)}${item.current ? '' : `, ${item.age_days} days old`}.` : 'No valuation date.', item.reason ? ` ${item.reason}` : ''),
-              !same && basis(item) && h('span', { key: 'basis', class: 'under' }, basis(item)),
+              h('span', { class: 'under' }, `${count(item.claims || 0, 'claim')}, `, item.valued_at ? `valued ${date(item.valued_at)}${item.current ? '' : `, ${item.age_days} days old`}.` : 'no valuation date.', item.reason ? ` ${item.reason}` : ''),
+              basis(item) && h('span', { key: 'basis', class: 'under' }, basis(item)),
               item.status !== 'clean' && h('button', { type: 'button', class: 'link quiet', onclick: () => emit({ type: 'open_document', document_id: item.id }) }, item.status === 'mapping' ? 'Match its columns' : 'Open full review')),
             h('td', { class: 'r num' }, money(tie.extracted) || absent('not added')),
             h('td', { class: 'r num' }, money(tie.printed) || absent('no total printed')),
@@ -1154,12 +1412,21 @@ export function mount(root, data, send) {
         }) : h('p', { key: 'box', class: 'empty' }, 'Tick at least one item to write the message.')))
   }
   const requestTitle = (item) => {
+    if (item.ask_label) return item.ask_label
     const where = [lineShort(item.line), item.term].filter(Boolean).join(' ')
     const is = /,| and /.test(item.term || '') ? 'are' : 'is'
-    return { missing: `${where} ${is} not in the file`, stale: `${where} ${is} out of date`, dropped: `A ${lineShort(item.line)} claim is gone from the latest run`, basis: 'What the amounts include is not stated', unread: 'A file could not be read' }[item.kind] || where
+    return { missing: `${where} ${is} not in the file`, stale: `${where} ${is} not currently valued`, dropped: `A ${lineShort(item.line)} claim is gone from the latest run`, basis: 'ALAE and deductible basis', unread: 'A file could not be read' }[item.kind] || where
   }
 
   /* ---------------------------------------------------------------- the tape */
+
+  /** What the claim's own parts make, when that is not the incurred we read. */
+  function parts(claim) {
+    if (claim.paid == null || claim.reserve == null) return null
+    const back = cents(claim.recovery)
+    const sum = cents(claim.paid) + cents(claim.reserve) - back
+    return sum === cents(claim.incurred) ? null : `Paid + reserve${back ? ' \u2212 recovered' : ''} is ${fromCents(sum)}`
+  }
 
   function tape() {
     const owner = documentOf(ui.doc)
@@ -1182,14 +1449,17 @@ export function mount(root, data, send) {
       }
       const edited = (claim.edits || {})[field]
       const editing = ui.edit && ui.edit.where === 'tape' && ui.edit.key === uid(claim)
-      lines.push(h('li', { key: claim.row_id, 'data-row': `tape|${uid(claim)}`, class: `tape-line${isPicked(claim) ? ' on' : ''}${edited || typed(claim, field) !== undefined ? ' two' : ''}${editing ? ' editing' : ''}` },
-        h('span', { class: 'tape-no', title: claim.number }, claim.number, edited && !wait && h('br', { key: 'br' }), edited && !wait && h('button', { type: 'button', class: 'link quiet undo', 'aria-label': `Put back the figure we read for ${claim.number}`, onclick: () => undo(claim, field) }, 'Undo')),
-        figure('tape', claim, field)))
+      const changed = edited || typed(claim, field) !== undefined
+      const why = !changed && suspect(claim, field) ? parts(claim) : null
+      // The line in question has two rows from the start, so correcting it moves nothing below it.
+      lines.push(h('li', { key: claim.row_id, 'data-row': `tape|${uid(claim)}`, class: `tape-line${isPicked(claim) ? ' on' : ''}${why ? ' two' : changed ? ' two changed' : ''}${editing ? ' editing' : ''}` },
+        h('span', { class: 'tape-no', title: claim.number }, claim.number, edited && !wait && h('button', { key: 'undo', type: 'button', class: 'link quiet undo', 'aria-label': `Put back the figure we read for ${claim.number}`, onclick: () => undo(claim, field) }, 'Undo')),
+        figure('tape', claim, field), why && h('span', { key: 'why', class: 'tape-why' }, why)))
     }
     if (other) lines.push(h('li', { key: 'other', class: 'tape-line rest-line' }, h('span', { class: 'tape-no' }, owner.claims > rows.length ? `${count(owner.claims - rows.length, 'other claim')} on this run` : 'Other rows on this run'), h('span', { class: 'num' }, fromCents(other))))
     return h('section', { key: 'tape', class: `tape${checked ? (tie.ties ? ' ties-out' : ' off') : ''}`, 'aria-label': 'Tie-out' },
       h('header', null, h('h2', null, `${lineName(owner.line)} ${short === 'recovery' ? 'recovered' : short}`), h('p', null, owner.carrier || 'Carrier not printed')),
-      rows.length ? h('ol', { class: 'tape-lines' }, lines) : h('p', { class: 'empty' }, 'No claims on this run.'),
+      rows.length ? h('ol', { class: 'tape-lines', onscroll: fade }, lines) : h('p', { class: 'empty' }, 'No claims on this run.'),
       h('div', { class: `tape-foot${wait ? ' wait' : ''}` },
         h('div', { class: 'tape-sum' }, h('span', null, 'We add'), h('span', { class: 'num', 'data-sum': '' }, money(tie.extracted) || absent('not added'))),
         h('div', { class: `tape-sum${ui.pick && ui.pick.total && ui.pick.document_id === owner.id ? ' on' : ''}` }, h('span', null, 'Carrier prints'),
@@ -1197,9 +1467,9 @@ export function mount(root, data, send) {
         h('div', { class: 'verdict', role: 'status' },
           !checked ? h('p', { class: 'unchecked' }, 'This run prints no total to check against.')
             : tie.ties ? [h('span', { key: 'w', class: 'verdict-word' }, 'Agrees'), h('span', { key: 'd', class: 'difference' }, tick('big'), '0.00')]
-              : [h('span', { key: 'w', class: 'verdict-word' }, over(tie) ? 'We are over by' : 'We are short by'), h('span', { key: 'd', class: 'difference' }, unsigned(tie.delta))]),
-        checked && !tie.ties && tapeAction(owner, wait),
-        checked && tie.ties && effects.has(owner.id) && h('dl', { key: 'effect', class: 'effect' }, effects.get(owner.id).map((row) => h('div', { key: row.label }, h('dt', null, row.label), h('dd', null, row.from, arrow(), h('b', null, row.to)))))))
+              : [h('span', { key: 'w', class: 'verdict-word' }, over(tie) ? 'We are over by' : 'We are short by'), h('span', { key: 'd', class: `difference${unsigned(tie.delta).length > 10 ? ' long' : ''}` }, unsigned(tie.delta))]),
+        checked && (!tie.ties ? tapeAction(owner, wait) : ui.big && effects.has(owner.id) && h('button', { key: 'back', type: 'button', class: 'btn strong act', onclick: () => enlarge(false) }, 'Back to the account')),
+      ))
   }
 
   /** One button under the difference, which never moves: check the figure, correct it, save it. */
@@ -1290,19 +1560,44 @@ export function mount(root, data, send) {
     if (inks.size > 8) inks.delete(inks.keys().next().value)
     readInk(doc, image).then((ink) => inks.set(image, ink), () => inks.set(image, null)).then(() => { if (host.isConnected) render() })
   }
+  /** Whether the page is shown folded instead of whole: where there is no width for a page that could be read. */
+  const folded = (proof) => ui.size === 'mid' && !ui.big && !!(proof && proof.image && proof.box)
+  /** The size of the close-up, before it has been drawn once and can be measured. */
+  function room() {
+    if (ui.room) return ui.room
+    const width = host.clientWidth || (win && win.innerWidth) || 1440
+    const height = host.clientHeight || (win && win.innerHeight) || 900
+    const taped = withTape()
+    if (ui.size === 'mid') return { width: taped ? width * 0.46 - 260 : 332, height: height - 104 }
+    return { width: ui.tab === 'claims' ? 460 : width * (ui.tight ? 0.48 : 0.5) - 40 - (taped ? 260 : 0), height: 0 }
+  }
   function strip(proof) {
     const size = imageSize(proof.image)
     if (!proof.box || !size) return null
     look(proof.image)
     const ink = inks.get(proof.image)
-    if (ink === undefined) return h('div', { class: 'strip waiting' })
+    const single = (proof.pages || 1) === 1
+    const kind = `strip${folded(proof) ? ' fill' : single ? ' tall' : ''}`
+    // Its height is settled before the page has been looked at, so nothing under it moves.
+    if (ink === undefined) return h('div', { key: 'strip', class: kind })
     const aspect = size.width / size.height
     const cell = proof.cell_box
-    const part = ink ? closeUp(ink, proof.box, cell, aspect, ui.size === 'mid' && ui.tab !== 'request') : { y: Math.max(0, proof.box[1] - 0.06), ht: 0.08, left: { x: proof.box[0], w: proof.box[2] - proof.box[0] }, right: null }
-    const marks = [cell || proof.box]
-    if (!part.right) return h('div', { class: 'strip' }, crop(proof.image, part.left, part.y, part.ht, aspect, 1, marks))
-    const share = part.left.w / (part.left.w + part.right.w)
-    return h('div', { class: 'strip two' }, crop(proof.image, part.left, part.y, part.ht, aspect, share, []), crop(proof.image, part.right, part.y, part.ht, aspect, 1 - share, [[Math.max(cell[0], part.right.x + 0.004), ...cell.slice(1)]]))
+    const { width, height } = room()
+    const { columns, bands } = ink ? closeUp(ink, proof.box, cell, aspect, { width, height: height || (win.innerWidth >= 1700 ? (single ? 300 : 260) : single ? 236 : 200) })
+      : { columns: [{ x: proof.box[0], w: proof.box[2] - proof.box[0] }], bands: [{ y: Math.max(0, proof.box[1] - 0.06), ht: 0.08 }] }
+    const total = columns.reduce((sum, column) => sum + column.w, 0)
+    return h('div', { key: 'strip', class: kind }, bands.map((band, i) => h('div', { key: `${i}`, class: 'strip-row' }, columns.map((column, j) =>
+      crop(proof.image, column, band, aspect, column.w / total, columns.length - 1, i === bands.length - 1 && j === columns.length - 1 ? [cell || proof.box] : [])))))
+  }
+  /** Once drawn, the close-up is laid out again if the space for it is not what was assumed. */
+  function measureStrip() {
+    const el = host.querySelector('.strip')
+    if (!el || !el.clientWidth) return
+    const now = { width: el.clientWidth, height: el.clientHeight }
+    const was = ui.room || room()
+    if (Math.abs(was.width - now.width) < 2 && Math.abs((was.height || now.height) - now.height) < 2) { ui.room = now; return }
+    ui.room = now
+    render()
   }
 
   function caption(proof) {
@@ -1312,29 +1607,39 @@ export function mount(root, data, send) {
     if (ui.blank) return h('p', { class: 'caption' }, ui.blank)
     if (!proof) return h('p', { class: 'caption' }, ui.asking ? 'Opening the page' : owner ? 'Click any figure to see the page it came from.' : 'The carriers\u2019 pages will show here.')
     let text
+    let after = null
     if (proof.partial) text = 'Finding the row'
     else if (claim) {
       const show = (value) => (MONEY.has(pick.field) ? money(value) : pick.field === 'date_of_loss' ? date(value) : pick.field === 'claim_status' ? statusName(value) : value) || 'nothing'
       const edit = (claim.edits || {})[pick.field]
       const scan = claim.method === 'vision'
       const who = h('b', null, claim.number)
-      if (edit) text = [who, ': read as ', h('b', null, show(edit.from)), ', corrected to ', h('b', null, show(edit.to)), '.']
-      else if (proof.box) text = [who, `, ${FIELD_NAME[pick.field] || 'claim'}`, proof.printed_text ? [': the page prints ', h('b', null, proof.printed_text)] : '', '.']
+      const open = mismatchOf(pick.document_id)
+      const proves = open && open.claim_row_id === claim.row_id && (open.field || 'incurred_total') === pick.field ? open.proof : null
+      if (edit) {
+        text = [who, ': read as ', h('b', null, show(edit.from)), ', corrected to ', h('b', null, show(edit.to)), '.']
+        if (ui.big) after = effects.get(pick.document_id)
+      } else if (proves) {
+        text = [who, ': ', proves.replace(/^Paid/, 'paid').split(/((?:= |We read )-?[\d,]+\.\d\d)/).map((part) => { const found = /^(= |We read )(.*)$/.exec(part); return found ? [found[1], h('b', null, found[2])] : part }),
+          ui.big && !proof.box && h('span', { key: 'where', class: 'aside line' }, scan ? `Find it under ${COLUMN[pick.field]}. This page is a scan, so nothing is marked on it.` : proof.note || 'The row could not be marked on this page.')]
+      } else if (proof.box) text = [who, `, ${FIELD_NAME[pick.field] || 'claim'}`, proof.printed_text ? [': the page prints ', h('b', null, proof.printed_text)] : '', '.']
       else if (scan) text = ['Find ', who, ', ', h('b', null, COLUMN[pick.field] || 'the row'), '. We read ', h('b', null, show(claim[SHORT[pick.field]])), '. ', h('span', { class: 'aside' }, 'This page is a scan, so nothing is marked on it.')]
       else text = [who, `, ${FIELD_NAME[pick.field] || 'claim'}: we read `, h('b', null, show(claim[SHORT[pick.field]])), '. ', proof.note || 'The row could not be marked on this page.']
     } else if (pick.total) text = [proof.box ? 'The carrier\u2019s own total' : proof.note || 'The carrier\u2019s own total is on this page. It could not be marked.', proof.box && proof.printed_text ? [': ', h('b', null, proof.printed_text)] : '', proof.box ? '.' : '']
-    else text = proof.note || (owner && (owner.carrier || owner.line) ? `${[owner.line && lineName(owner.line), owner.carrier].filter(Boolean).join(', ')}. ${owner.valued_at ? `Valued ${date(owner.valued_at)}${owner.current === false ? `, ${owner.age_days} days old` : ''}.` : 'No valuation date.'}` : '')
+    else text = (owner && (owner.carrier || owner.line) ? `${[owner.line && lineName(owner.line), owner.carrier].filter(Boolean).join(', ')}. ${owner.valued_at ? `Valued ${date(owner.valued_at)}${owner.current === false ? `, ${owner.age_days} days old` : ''}.` : 'No valuation date.'}` : proof.note || '')
     const open = claim && mismatchOf(pick.document_id)
     // The figure in question is corrected from the tape, where the difference is.
     const onTapeButton = open && withTape() && open.claim_row_id === claim.row_id
     const canEdit = claim && !proof.partial && FIELD_NAME[pick.field] && !ui.edit && !onTapeButton && !docWaits(pick.document_id)
     const onTape = owner && owner.tie && owner.tie.field === pick.field && ui.tab !== 'claims'
     return h('p', { class: 'caption' }, h('span', null, text), canEdit && h('button', {
-      type: 'button', class: 'btn', onclick: () => {
+      type: 'button', class: (claim.edits || {})[pick.field] ? 'link again' : 'btn', onclick: () => {
         if (onTape || ui.big) startEdit('tape', claim, (owner.tie && owner.tie.field) || pick.field)
         else { if (!shownClaims().includes(claim)) ui.filter = { line: '', year: '', open: false, large: false, row: uid(claim) }; ui.tab = 'claims'; startEdit('claims', claim, pick.field) }
       },
-    }, (claim.edits || {})[pick.field] ? 'Change it again' : 'Correct this figure'))
+    }, (claim.edits || {})[pick.field] ? 'Change it again' : 'Correct this figure'),
+    // What the correction did further up, on the line that is kept for it: nothing moves when it lands.
+    after && h('span', { key: 'effect', class: 'effect' }, after.map((row) => h('span', { key: row.label }, `${row.label} ${row.from}`, arrow(), h('b', null, row.to)))))
   }
 
   const withTape = () => ui.tab === 'history' || ui.tab === 'documents' || (ui.big && ui.tab !== 'request')
@@ -1343,36 +1648,48 @@ export function mount(root, data, send) {
     const proof = ui.proof
     const pick = ui.pick || {}
     const owner = ui.blank ? null : documentOf(pick.document_id) || documentOf(ui.doc)
-    const page = proof ? proof.page : 0
+    const page = proof ? ui.page || proof.page : 0
+    const fold = folded(proof)
     const total = (proof && proof.pages) || (owner && owner.pages) || 0
-    const turn = (by) => show({ document_id: owner.id, page: page + by })
     const taped = withTape()
     const zoom = (to) => { ui.zoom = Math.max(1, Math.min(3, to)); render() }
     return h('aside', { key: 'pane', class: `pane${taped ? '' : ' no-tape'}`, 'aria-label': 'Proof' },
       h('div', { class: 'pane-head' },
-        ui.big && h('button', { key: 'close', type: 'button', class: 'btn pane-close', onclick: () => enlarge(false) }, 'Back to the account'),
+        ui.big && h('button', { key: 'close', type: 'button', class: 'btn pane-close', 'aria-label': 'Back to the account, close the page', onclick: () => enlarge(false) }, chevron(true), 'Back'),
         h('span', { class: 'file', title: owner && owner.filename }, owner ? owner.filename : ''),
         ui.big && sampleNote() && h('span', { key: 'sample', class: 'from' }, sampleNote()),
         owner && h('span', { class: 'pager' },
           total > 0 && page > 0 && h('span', null, `Page ${page} of ${total}`),
-          total > 1 && page > 0 && [
+          total > 1 && page > 0 && !fold && [
             h('button', { key: 'b', type: 'button', class: 'icon', 'aria-label': 'Previous page', disabled: page <= 1, onclick: () => turn(-1) }, chevron(true)),
             h('button', { key: 'f', type: 'button', class: 'icon', 'aria-label': 'Next page', disabled: page >= total, onclick: () => turn(1) }, chevron(false))],
           ui.big ? [
-            h('button', { key: 'o', type: 'button', class: 'btn', disabled: ui.zoom <= 1, onclick: () => zoom(ui.zoom - 0.5) }, 'Smaller'),
-            h('button', { key: 'i', type: 'button', class: 'btn', disabled: ui.zoom >= 3, onclick: () => zoom(ui.zoom + 0.5) }, 'Larger')]
+            h('button', { key: 'o', type: 'button', class: 'icon', 'aria-label': 'Smaller', title: 'Smaller', disabled: ui.zoom <= 1, onclick: () => zoom(ui.zoom - 0.5) }, sign(false)),
+            h('button', { key: 'i', type: 'button', class: 'icon', 'aria-label': 'Larger', title: 'Larger', disabled: ui.zoom >= 3, onclick: () => zoom(ui.zoom + 0.5) }, sign(true))]
             : h('button', { key: 'e', type: 'button', class: 'btn', 'data-id': 'enlarge', onclick: () => enlarge(true) }, 'Enlarge'))),
       h('div', { class: 'desk' },
         h('div', { key: 'sheet', class: 'proof' },
           caption(proof),
           !ui.big && proof && proof.image && strip(proof),
-          h('div', { class: 'sheet-scroll' },
-            proof && proof.image ? h('div', { key: `${proof.document_id}|${proof.page}`, class: 'sheet', style: ui.big && ui.zoom !== 1 ? `width:${ui.zoom * 100}%` : null },
-              // Its shape is known before it has loaded, so the marked row can be scrolled to straight away.
-              h('img', { src: proof.image, style: shape(proof.image), alt: `Page ${proof.page} of ${owner ? owner.filename : 'the document'}` }),
-              proof.box && h('i', { key: 'row' + keyOf(pick), class: 'row-mark', style: place(proof.box, 3) }))
-              : proof && !ui.asking ? h('p', { key: 'no', class: 'empty' }, proof.note || 'This page cannot be shown.') : null)),
+          !fold && h('div', { key: 'scroll', class: 'sheet-scroll', onscroll: follow }, stack(proof, owner))),
         taped && tape()))
+  }
+  /** Every page of the document, one under the other as they were stapled. A page not here yet keeps its place. */
+  function stack(proof, owner) {
+    if (ui.blank || !owner) return null
+    if (proof && !proof.image && !ui.asking) return h('p', { key: 'no', class: 'empty' }, proof.note || 'This page cannot be shown.')
+    const total = (proof && proof.pages) || owner.pages || 0
+    const known = proof && proof.image ? shape(proof.image) : 'aspect-ratio:11 / 8.5'
+    const small = !ui.big
+    return h('div', { key: `stack ${owner.id}`, class: 'sheets', style: ui.big && ui.zoom !== 1 ? `width:${ui.zoom * 100}%` : null }, Array.from({ length: total }, (_, i) => {
+      const page = i + 1
+      const here = proof && proof.page === page
+      const image = here ? proof.image : pages.get(`${owner.id}|${page}`)
+      return h('div', { key: `${page}`, class: 'sheet', 'data-page': `${page}`, style: image ? null : known },
+        // Its shape is known before it has loaded, so the marked row can be scrolled to straight away.
+        image && h('img', { key: 'page', src: image, style: shape(image), alt: `Page ${page} of ${owner.filename}` }),
+        here && proof.box && h('i', { key: 'row' + keyOf(ui.pick), class: 'row-mark', style: small ? place(proof.box, 3, 2) : place(proof.box, 5, 4) }))
+    }))
   }
   const shape = (image) => {
     const size = imageSize(image)
@@ -1386,6 +1703,7 @@ export function mount(root, data, send) {
     const alert = ui.error && h('p', { key: 'error', class: 'alert', role: 'alert' }, h('span', null, ui.error), h('button', { type: 'button', class: 'link', onclick: () => { ui.error = null; render() } }, 'Dismiss'))
     host.setAttribute('data-size', ui.size)
     host.setAttribute('data-tab', ui.tab)
+    host.toggleAttribute('data-tight', ui.tight)
     host.toggleAttribute('data-big', ui.big)
     patchKids(host, [
       h('main', { key: 'work', class: 'work', inert: ui.big ? true : undefined },
@@ -1394,6 +1712,10 @@ export function mount(root, data, send) {
         h('div', { key: 'body-' + ui.tab, class: 'scroll', id: 'll-panel', role: 'tabpanel', 'aria-labelledby': `ll-tab-${ui.tab}` }, body)),
       pane(),
     ], false)
+    if (settling) return
+    settling = true
+    settle()
+    settling = false
     if (focusNext) {
       const { id, select } = focusNext
       focusNext = null
@@ -1403,6 +1725,14 @@ export function mount(root, data, send) {
         if (target.tagName === 'INPUT' && target.type === 'text') select ? target.select() : target.setSelectionRange(target.value.length, target.value.length)
       }
     }
+  }
+
+  /** What only the drawn screen knows: the room for the close-up, and how wide this system's scrollbars are. */
+  function settle() {
+    measureStrip()
+    const scroller = host.querySelector('.scroll')
+    if (scroller) host.style.setProperty('--bar', `${scroller.offsetWidth - scroller.clientWidth}px`)
+    fade()
   }
 
   function save(file) {
@@ -1454,9 +1784,12 @@ export function mount(root, data, send) {
       ui.notice = null
       ui.waiting = []
       ui.asking = false
+      if (fetching) refusedPages.add(`${fetching.document_id}|${fetching.page}`)
+      fetching = null
     }
     render()
-    revealMark()
+    reveal()
+    around()
     if (owner) readd(owner)
   }
 
@@ -1470,11 +1803,12 @@ export function mount(root, data, send) {
   const measure = () => {
     const width = host.clientWidth || (win && win.innerWidth) || 1440
     const size = width >= 1320 ? 'wide' : width >= 1100 ? 'mid' : 'narrow'
+    ui.tight = width < 1420
     if (size !== ui.size) { ui.size = size; if (size !== 'narrow') ui.big = false; return true }
     return false
   }
   measure()
-  const watcher = win && win.ResizeObserver ? new win.ResizeObserver(() => { if (measure()) render() }) : null
+  const watcher = win && win.ResizeObserver ? new win.ResizeObserver(() => { const was = ui.room; ui.room = null; if (measure() || was) { revealed = ''; render(); reveal() } }) : null
   if (watcher) watcher.observe(host)
   host.addEventListener('keydown', (event) => { if (event.key === 'Escape' && ui.big && !ui.edit) enlarge(false) })
 
@@ -1484,6 +1818,8 @@ export function mount(root, data, send) {
   if (!ui.pick) first()
   if (narrow) ui.big = false
   render()
+  reveal()
+  around()
 
   return { update, destroy() { if (watcher) watcher.disconnect(); clearTimeout(copyTimer); clearTimeout(hoverTimer); host.remove() } }
 }
@@ -1517,6 +1853,7 @@ export function mountIntake(root, data, send) {
   let over = false
   let sent = null // names of the files on their way
   let refused = null
+  let opening = false // the sample was asked for, and its files are not listed yet
 
   const toBase64 = (buffer) => {
     const bytes = new Uint8Array(buffer)
@@ -1542,7 +1879,7 @@ export function mountIntake(root, data, send) {
     const busy = state.busy
     const files = waitingFiles()
     return h('div', { key: 'reading', class: 'door', role: 'status' },
-      h('h1', null, typeof busy === 'string' ? busy : (busy && busy.message) || (files.length ? `Reading ${count(files.length, 'file')}` : 'Reading the submission')),
+      h('h1', null, typeof busy === 'string' ? busy : (busy && busy.message) || (files.length ? `Reading ${count(files.length, 'file')}` : 'Opening the submission')),
       h('p', { class: 'standing' }, 'Every claim is read, added up and checked against the total its carrier printed. Scanned pages take longest.'))
   }
   function door() {
@@ -1558,21 +1895,29 @@ export function mountIntake(root, data, send) {
       recent.length > 0 && h('section', { key: 'recent', class: 'recent' }, h('h2', null, 'Open again'),
         h('ul', null, recent.map((item, i) => h('li', { key: item.id || i }, h('button', { type: 'button', class: 'link', onclick: () => send({ type: 'recent', id: item.id, nonce: ++nonce }) }, item.name || item.id), h('span', { class: 'under' }, [item.status_label, date(item.received)].filter(Boolean).join(', ')))))))
   }
-  /** The other half is the desk: the sample email lies on it, then the files being read. */
+  /** What became of a file, in the words that fit beside its name. */
+  const became = (status) => status.replace(/^Read, (.)/, (_, letter) => letter.toUpperCase())
+  /** The other half is the desk. The email lies on it, and what it holds is ticked off as it is read. */
   function desk(busy) {
-    if (busy) {
-      const files = waitingFiles()
-      return h('div', { key: 'desk', class: 'landing' }, files.length > 0 && h('ul', { key: 'files', class: 'pile' }, files.map((file, i) => h('li', { key: `${i} ${file.name}` }, h('b', null, file.name), file.status && h('span', { class: 'under' }, file.status)))))
-    }
     const sample = { ...SAMPLE, ...state.sample }
-    return h('div', { key: 'desk', class: 'landing' }, state.sample_available && h('section', { key: 'sample', class: 'letter', 'aria-labelledby': 'll-sample' },
-      h('p', { class: 'letter-from' }, `${sample.from}, ${date(sample.received) || sample.received}`),
-      h('h2', { id: 'll-sample' }, sample.subject),
-      h('p', { class: 'letter-count' }, sentence(`${word(sample.files.length)} ${sample.files.length === 1 ? 'attachment' : 'attachments'}`)),
-      h('ul', null, sample.files.map((file) => h('li', { key: file.name }, h('span', null, file.name), h('span', { class: 'what' }, file.note)))),
-      h('div', { class: 'letter-do' },
-        h('button', { type: 'button', class: 'btn strong', onclick: () => { state.busy = state.busy || true; sent = null; refused = null; render(); send({ type: 'sample', nonce: ++nonce }) } }, 'Open the sample submission'),
-        h('p', null, 'A synthetic sample: every name and figure is invented, and one figure on the scanned page is planted wrong.'))))
+    const known = new Map(sample.files.map((file) => [file.name, file]))
+    const files = busy ? waitingFiles() : []
+    const itself = files.length ? files.every((file) => known.has(file.name)) : opening
+    if (busy ? !itself && !files.length : !state.sample_available) return h('div', { key: 'desk', class: 'landing' })
+    const rows = busy && !itself ? files : sample.files.map((file) => files.find((item) => item.name === file.name) || (busy ? { name: file.name } : file))
+    const done = files.filter((file) => file.status && !['Waiting', 'Reading'].includes(file.status)).length
+    return h('div', { key: 'desk', class: 'landing' }, h('section', { key: 'letter', class: 'letter', 'aria-labelledby': 'll-sample' },
+      busy && !itself ? h('h2', { key: 'title', id: 'll-sample' }, count(rows.length, 'file')) : [
+        h('p', { key: 'from', class: 'letter-from' }, `${sample.from}, ${date(sample.received) || sample.received}`),
+        h('h2', { key: 'title', id: 'll-sample' }, sample.subject)],
+      h('ul', null, rows.map((file, i) => {
+        const state = file.status && file.status !== 'Waiting' ? (file.status === 'Reading' ? ' now' : ' done') : ''
+        return h('li', { key: `${i} ${file.name}` }, h('span', null, file.name), h('span', { class: `what${state}` }, state ? became(file.status) : (known.get(file.name) || {}).note || file.status || null))
+      })),
+      busy ? h('p', { key: 'count', class: 'letter-do reading-count' }, `${done} of ${rows.length} done`)
+        : h('div', { key: 'do', class: 'letter-do' },
+          h('button', { type: 'button', class: 'btn strong', onclick: () => { opening = true; state.busy = state.busy || true; sent = null; refused = null; render(); send({ type: 'sample', nonce: ++nonce }) } }, 'Open the sample submission'),
+          h('p', null, 'A synthetic sample: every name and figure is invented. The scanned page was read from a recorded answer with one figure changed.'))))
   }
   function render() {
     const busy = !!(state.busy || sent)
@@ -1587,7 +1932,7 @@ export function mountIntake(root, data, send) {
   render()
   return {
     update(next) {
-      if (next.error || ('busy' in next && !next.busy)) sent = null
+      if (next.error || ('busy' in next && !next.busy)) { sent = null; opening = false }
       state = { ...state, ...next }
       render()
     },

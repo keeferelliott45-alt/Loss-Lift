@@ -110,13 +110,13 @@ const steps = {
   async 'the sample is read file by file, by name'() {
     const seen = new Set()
     const opened = await timed('sample load', () => button('Open the sample submission').click(), () => {
-      for (const row of all('.pile li')) seen.add(row.textContent)
+      for (const row of all('.letter li')) seen.add(row.textContent)
       return one('.history')
     })
     assert.ok(opened)
     const said = [...seen].join('\n')
     assert.match(said, /Reading/)
-    assert.match(said, /Read, \d+ claims/)
+    assert.match(said, /\.pdf\d+ claims/)
     assert.match(said, /The same file again/)
     assert.match(said, /xlsx.*not read/)
     assert.match(text('.top .from'), /ynthetic/)
@@ -130,7 +130,7 @@ const steps = {
   },
   async 'typing 18400 makes the run agree, to the cent'() {
     await figure('18400')
-    assert.match(events.at(-1).value, /^18400\.00$/)
+    assert.match(events.findLast((event) => event.type === 'edit').value, /^18400\.00$/)
     await timed('edit', () => {}, () => /Agrees0\.00/.test(text('.verdict')) && settled())
     assert.match(text('.effect'), /Auto 2024/)
     assert.equal(all('.history .red').length, 0)
@@ -165,7 +165,7 @@ const steps = {
     press(field, 'Enter')
     await until(() => settled() && text('.expired') !== before, 'the premium')
     assert.equal(field.value, '100,000')
-    const wrong = await post({ type: 'premium', nonce: 5, term_key: events.at(-1).term_key, value: '1.2.3' })
+    const wrong = await post({ type: 'premium', nonce: 5, term_key: events.findLast((event) => event.type === 'premium').term_key, value: '1.2.3' })
     assert.match(wrong.error.message, /such as 48,500/)
   },
   async 'the file that is not a loss run is set aside'() {

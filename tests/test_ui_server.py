@@ -33,7 +33,7 @@ class Desk:
         self.events.append(event)
         if event == {"type": "boom"}:
             raise RuntimeError("Jane Roe 18,400.00")
-        return {"screen": "intake", "says": "Überschuß"}
+        return {"screen": "intake", "says": "Überschuß", "cut": "\ud83d"}
 
 
 @pytest.fixture
@@ -133,6 +133,7 @@ def test_an_event_needs_this_runs_token(running, value):
 def test_an_event_is_answered_as_json_and_never_kept(running):
     status, headers, body = ask(running, "POST", "/event", {"type": "hello"}, token(running))
     assert status == 200 and json.loads(body)["says"] == "Überschuß"
+    assert body.isascii(), "half a character in a file name must not end the connection"
     assert headers["Cache-Control"] == "no-store"
     assert headers["Content-Type"] == "application/json; charset=utf-8"
 

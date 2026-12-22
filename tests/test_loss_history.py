@@ -10,8 +10,8 @@ import pytest
 from core.account import build_account
 from core.loss_history import (
     CURRENT, MISSING, NOT_EXPECTED, OUTSIDE, REVIEW, STALE, UNRESOLVED, UNSTATED_LINE,
-    HistoryRequest, build_loss_history, loss_ratio, request_message, term_key,
-    year_spans,
+    HistoryRequest, build_loss_history, expense_in_paid, first_name, loss_ratio, request_message,
+    term_key, year_spans,
 )
 from core.schema import (
     AlaeTreatment, ClaimStatus, DeductibleBasis, LineOfBusiness, LogicalRun, RunConfidence,
@@ -114,14 +114,15 @@ def test_an_undated_run_never_outranks_a_dated_one():
 
 
 def test_a_run_that_is_not_clean_is_review_even_when_it_is_also_stale():
-    doc = document("a.pdf", one_a_year("A", [2026]), terms=[year(2026)],
+    doc = document("a.pdf", one_a_year("A", [2025, 2026]), terms=[year(2025), year(2026)],
                    valued=AS_OF - timedelta(days=200),
                    totals={"incurred_total": Decimal("999.00")})
-    key = term_key("GL", *year(2026))
-    found = history(doc, premiums={key: Decimal(2000)}, lookback_years=1)
-    term = found.terms[0]
-    assert term.state == REVIEW and term.stale
-    assert "The loss ratio uses figures still under review." in term.notes
+    found = history(doc, premiums={term_key("GL", *year(y)): Decimal(2000) for y in (2025, 2026)},
+                    lookback_years=2)
+    running, over = found.terms
+    assert {t.state for t in found.terms} == {REVIEW} and running.stale and over.stale
+    said = "The loss ratio uses figures still under review."
+    assert said in over.notes and said not in running.notes  # a term in force is shown no ratio
     assert [r.kind for r in found.requests] == ["stale", "basis"]
 
 
@@ -341,7 +342,7 @@ def test_the_expired_ratio_takes_both_halves_from_the_same_terms():
     assert any("premium entered is zero" in n for n in row(found, 2022).cells["GL"].notes)
     current = row(found, 2026).cells["GL"]
     assert current.terms[0].in_force and current.loss_ratio == 100
-    assert "11 months of losses against the full term's premium" in current.notes[-1]
+    assert "the losses are for 11 months of it" in current.notes[-1]
     with pytest.raises(ValueError):
         HistoryRequest(as_of=AS_OF, premiums={keys[2024]: Decimal(-1)})
 
@@ -394,6 +395,119 @@ def test_years_in_a_row_read_as_a_range():
     assert year_spans([2019, 2020, 2021, 2023, 2024]) == "2019 to 2021, 2023 and 2024"
 
 
+# --- one claim, once ---------------------------------------------------------
+
+
+OTHER = dict(terms=[year(2026)], valued=date(2026, 10, 31))
+SAME_POLICY = [
+    ("Ostermead Indemnity", "OGL 1"), ("OSTERMEAD INDEMNITY", "OGL1"),
+    ("Ostermead Indemnity Co.", "OGL-1"), ("The Ostermead Indemnity Company", None),
+    # A renumbered policy, or the group's other company: the number and the date still match.
+    ("Ostermead Indemnity", "OGL-26-0001"), ("Ostermead Surety", "OGL-1")]
+
+
+@pytest.mark.parametrize("carrier, policy", SAME_POLICY)
+def test_one_claim_under_a_name_written_two_ways_is_never_counted_twice(carrier, policy):
+    new = document("new.pdf", one_a_year("A", [2026]), terms=[year(2026)], valued=FRESH)
+    old = document("old.pdf", one_a_year("A", [2026]), carrier=carrier, policy=policy, **OTHER)
+    found = history(old, new, lookback_years=1)
+    assert sum(t.totals.claims for t in found.terms) == found.totals.claims
+    if found.totals.claims == 1:  # the account could tell they are one, and merged them
+        assert found.totals.incurred == 1000
+        return
+    assert found.totals.incurred is None and "counted twice" in found.totals.why["incurred"]
+    assert {t.state for t in found.terms} == {REVIEW}
+    assert not found.line_totals["GL"].confirmed and not found.account_total.final
+
+
+def test_numbers_that_are_only_alike_are_two_claims():
+    """Carriers that number each term from one, and two carriers with one number."""
+    first = document("a.pdf", [claim("1", date(2025, 6, 1), "10")], terms=[year(2025)], valued=FRESH)
+    second = document("b.pdf", [claim("1", date(2026, 6, 1), "20")], terms=[year(2026)], valued=FRESH)
+    third = document("c.pdf", [claim("1", date(2026, 7, 1), "40")], terms=[year(2026)], valued=FRESH,
+                     carrier="Birch Casualty", policy="B-9")
+    comp = document("d.pdf", [claim("1", date(2026, 6, 1), "80")], terms=[year(2026)], valued=FRESH,
+                    line=LineOfBusiness.WC, policy="W-1")
+    found = history(first, second, third, comp, lookback_years=2)
+    assert found.totals.incurred == 150 and {t.state for t in found.terms} == {CURRENT}
+
+
+def test_a_loss_on_the_renewal_day_listed_under_both_terms_is_not_added_twice():
+    both = claim("A-9", date(2026, 1, 1), "0", "50000")
+    before = document("a.pdf", [both, *one_a_year("A", [2025])], terms=[year(2025)], valued=FRESH)
+    after = document("b.pdf", [both.model_copy(), *one_a_year("A", [2026])], terms=[year(2026)],
+                     valued=FRESH)
+    found = history(before, after, lookback_years=2)
+    assert found.totals.incurred is None and "renewal day" in found.totals.why["incurred"]
+    assert states(found, "GL") == {"2026": REVIEW, "2025": REVIEW}
+
+
+def test_two_runs_valued_the_same_day_that_disagree_do_not_settle_it_by_file_name():
+    def run(name, *claims):
+        return document(name, [claim("A", date(2026, 2, 1), "10", row=1), *claims],
+                        terms=[year(2026)], valued=FRESH)
+    more = claim("B", date(2026, 3, 1), "90", row=2)
+    less = claim("B", date(2026, 3, 1), "10", row=2)
+    for one, two in ((run("a.pdf", more), run("b.pdf", less)), (run("b.pdf", more), run("a.pdf", less))):
+        found = history(one, two, lookback_years=1)
+        assert found.terms[0].state == REVIEW
+        assert "Two runs valued Nov 30, 2026 disagree on B." in found.terms[0].notes
+    # A claim only one of them lists was not dropped: neither run is the later.
+    found = history(run("a.pdf", more), run("b.pdf"), lookback_years=1)
+    assert found.terms[0].state == REVIEW and not found.dropped
+    assert [r.kind for r in found.requests] == ["basis"]
+    # The same thing said twice is no question, nor is a column only one of them prints.
+    quiet = run("b.pdf", more.model_copy())
+    for held in quiet.claims:
+        held.recovery_total = None
+    assert history(run("a.pdf", more), quiet, lookback_years=1).terms[0].state == CURRENT
+
+
+def test_a_later_run_settles_what_two_earlier_ones_disagreed_on():
+    def run(name, paid, valued):
+        return document(name, [claim("A", date(2026, 2, 1), paid)], terms=[year(2026)], valued=valued)
+    early = date(2026, 10, 31)
+    found = history(run("a.pdf", "10", early), run("b.pdf", "90", early), run("c.pdf", "50", FRESH),
+                    lookback_years=1)
+    assert found.terms[0].state == CURRENT and found.totals.incurred == 50
+
+
+def test_a_run_that_gave_no_claims_has_no_figures():
+    gl = document("gl.pdf", one_a_year("A", [2026]), terms=[year(2026)], valued=FRESH)
+    empty = document("wc.pdf", [], terms=[year(2026)], valued=FRESH, line=LineOfBusiness.WC,
+                     policy="W-1", totals={})
+    found = history(gl, empty, premiums={term_key("WC", *year(2026)): Decimal(500)},
+                    lookback_years=1)
+    cell = found.years[0].cells["WC"]
+    assert (cell.state, cell.totals.claims, cell.totals.incurred, cell.totals.paid) == (
+        REVIEW, None, None, None)
+    assert any("no claims were read from wc.pdf" in n for n in cell.notes)
+    assert found.years[0].cells["GL"].totals.incurred == 1000
+    assert found.years[0].totals.incurred is None and found.totals.incurred is None
+    assert found.line_totals["WC"].note.startswith("Not totalled: no claims were read from wc.pdf.")
+
+
+def test_an_unread_run_does_not_drop_the_claims_of_the_one_before():
+    old = document("old.pdf", one_a_year("A", [2026]), terms=[year(2026)], valued=date(2026, 10, 31))
+    empty = document("new.pdf", [], terms=[year(2026)], valued=FRESH, totals={})
+    found = history(old, empty, lookback_years=1)
+    assert not found.dropped and found.totals.incurred is None
+    assert not [r for r in found.requests if r.kind == "dropped"]
+
+
+def test_a_total_says_what_the_latest_runs_list_and_whether_it_is_final():
+    found = history(*scenario_documents(corrected=True), premiums=scenario_premiums())
+    gl, auto, account = found.line_totals["GL"], found.line_totals["AUTO"], found.account_total
+    assert (gl.latest_runs_incurred, gl.dropped_incurred) == (Decimal("228700.5"), 12500)
+    assert (account.latest_runs_incurred, account.dropped_incurred) == (Decimal("491860.9"), 12500)
+    assert auto.latest_runs_incurred == auto.totals.incurred and auto.dropped_incurred is None
+    assert (gl.confirmed, gl.final, auto.confirmed, auto.final, account.final) == (
+        True, False, True, True, False)
+    before = history(*scenario_documents()).line_totals
+    assert (before["AUTO"].confirmed, before["AUTO"].final, before["WC"].final) == (
+        False, False, True)
+
+
 # --- the message -----------------------------------------------------------
 
 
@@ -439,3 +553,64 @@ def test_reported_but_unknown_status_is_not_counted_open():
                              claim("B", date(2026, 2, 1), "10", row=2, status=ClaimStatus.REOPENED)],
                    terms=[year(2026)], valued=FRESH)
     assert history(doc, lookback_years=1).totals.open == 1
+
+
+def test_a_year_between_two_terms_asks_whether_that_carrier_wrote_it():
+    def ask(*documents, **settings):
+        return next(r for r in history(*documents, **settings).requests if r.kind == "missing")
+    between = ask(*scenario_documents())
+    assert between.text == (
+        "General liability: did Ostermead Indemnity write 2023–24? If so please send that term, "
+        "currently valued. If not, please name the carrier or confirm no coverage was in force.")
+    assert between.label == "GL 2023–24 loss run"
+    changed = ask(document("a.pdf", one_a_year("A", [2023]), terms=[year(2023)], valued=FRESH),
+                  document("b.pdf", one_a_year("B", [2026]), terms=[year(2026)], valued=FRESH,
+                           carrier="Birch Casualty", policy="B-1"), lookback_years=4)
+    assert "did Ostermead Indemnity or Birch Casualty write 2024–25 and 2025–26?" in changed.text
+    assert "those terms" in changed.text and changed.label.endswith("loss runs")
+    # Nobody on one side, or a carrier not named: no carrier is suggested.
+    for name, lookback in (("Ostermead Indemnity", 5), (None, 3)):
+        text = ask(document("a.pdf", one_a_year("A", [2024, 2026]), terms=[year(2024), year(2026)],
+                            valued=FRESH, carrier=name), lookback_years=lookback).text
+        assert "did " not in text and "written confirmation" in text
+
+
+def test_every_request_has_a_short_label():
+    assert [r.label for r in history(*scenario_documents()).requests] == [
+        "GL 2023–24 loss run", "Current GL 2022–23 and 2024–25 runs",
+        "What happened to FC-25-0152", "ALAE and deductible basis"]
+
+
+@pytest.mark.parametrize("sender, name", [
+    ("Dana Whitlock <dana@x.example>", "Dana"), ('"Whitlock, Dana" <d@x.example>', "Dana"),
+    ("DANA WHITLOCK <d@x.example>", "Dana"), ("Dana M. Whitlock <d@x.example>", "Dana"),
+    ("Zoë O'Neil-Hart <z@x.example>", "Zoë"),
+    ("dana@x.example", None), ("Submissions <s@x.example>", None), (None, None), ("", None),
+    ("Hallowmere Risk Partners <s@x.example>", None), ("D. Whitlock <d@x.example>", None),
+    ("Commercial Lines Team <s@x.example>", None), ("Desk 4 <s@x.example>", None)])
+def test_the_greeting_uses_a_first_name_only_where_the_email_gives_one(sender, name):
+    assert first_name(sender) == name
+    text = request_message(INSURED, history(*scenario_documents()).requests, name)
+    assert text.startswith(f"Hello {name}," if name else "Hello,")
+    assert "\n\n2. " in text and "\n\n3. " in text  # a blank line between the asks
+
+
+def test_expense_is_shown_to_be_in_paid_only_by_columns_that_add_up():
+    def rows(*amounts):
+        return [claim(f"C-{n}", date(2026, 2, 1), paid, paid_indemnity=i and Decimal(i),
+                      paid_medical=m and Decimal(m), paid_expense=e and Decimal(e))
+                for n, (i, m, e, paid) in enumerate(amounts)]
+    assert "all 2 rows" in expense_in_paid(rows(("5", "3", "2", "10"), ("1", "0", "0", "1")))
+    assert expense_in_paid(rows(("5", None, "2", "7"))) == (
+        "Paid indemnity and expense add to total paid on its one row.")
+    for shown in (
+            [("5", "3", "2", "8"), ("1", "0", "0", "1")],  # paid leaves the expense out
+            [("5", "3", "2", "10"), ("1", "0", None, "1")],  # one cell is not printed
+            [("5", "3", "0", "8")],  # no expense was paid, so nothing is shown
+            [("5", "3", None, "8")], [(None, None, "2", "2")], []):
+        assert expense_in_paid(rows(*shown)) is None
+    run = document("wc.pdf", rows(("5", "3", "2", "10")), terms=[year(2026)], valued=FRESH,
+                   line=LineOfBusiness.WC)
+    found = history(run, lookback_years=1)
+    assert found.requests[-1].label == "Deductible basis" and "ALAE" not in found.requests[-1].text
+    assert run.claims[0].alae_treatment is AlaeTreatment.UNKNOWN  # never written to the claim

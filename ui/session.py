@@ -21,7 +21,7 @@ import binascii
 import sys
 import threading
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from core.plain_text import whole_text
 from ui.pages import PageStore
 from ui.reading import (
     MAX_FILES, Dropped, Progress, Reading, Refused, SampleMaker, Stopped, read_files,
@@ -108,6 +109,17 @@ def typed_date(value: Any, order: str | None) -> date:
     if parsed.value is None:
         raise Refused("Type a date, like 2025-03-04.")
     return parsed.value
+
+
+def _whole_event(value: Any) -> Any:
+    """An event with no half characters in its text: they could be neither kept nor saved."""
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, list):
+        return [_whole_event(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _whole_event(item) for key, item in value.items()}
+    return value
 
 
 def _typed(document: Any, field: str, value: Any) -> Any:
@@ -381,17 +393,11 @@ class Account:
         says = MATCH_COLUMNS if result.needs_mapping else DOCUMENT_SCREENS
         raise Refused(says.format(name=result.document.source_filename))
 
-    def close(self) -> str | None:
-        """Forget the account and delete its staged files. Says so if one would not go."""
-        from core.ingest import discard
-
+    def close(self) -> list[Any]:
+        """Forget the account and delete its staged files. Gives back any that would not go."""
         self.pages.clear()
-        left = [1 for staged in self.reading.staged.values() if not discard(staged).gone]
-        self.reading.staged = {}
-        if not left:
-            return None
-        return (f"{len(left)} temporary cop{'y' if len(left) == 1 else 'ies'} of the files could "
-                "not be deleted yet. LossLift removes what is left the next day it is started.")
+        staged, self.reading.staged = list(self.reading.staged.values()), {}
+        return _discard(staged)
 
 
 # --------------------------------------------------------------------------
@@ -417,15 +423,19 @@ class Session:
         self._progress: Progress | None = None
         self._worker: threading.Thread | None = None
         self._error: str | None = None
+        #: Staged copies that would not be deleted, kept until they are.
+        self._left: list[Any] = []
         self._ended = False
 
     # -- events
 
     def handle(self, event: Any) -> dict[str, Any]:
         """One event in, one answer out. Never raises."""
-        nonce = event.get("nonce") if isinstance(event, dict) else None
+        nonce = None
         with self._lock:
             try:
+                event = _whole_event(event)
+                nonce = event.get("nonce") if isinstance(event, dict) else None
                 answer = self._answer(event)
             except Refused as refused:
                 answer = {"error": {"nonce": nonce, "message": str(refused)}}
@@ -487,8 +497,17 @@ class Session:
         if kind == "close":
             self._account = None
             self._error = None
-            return self._state(account.close())
+            return self._state(self._clear(account.close()))
         raise Refused("That request was not understood.")
+
+    def _clear(self, more: list[Any] = ()) -> str | None:
+        """Delete what is left on disk, trying again whatever would not go before."""
+        self._left = _discard([*self._left, *more])
+        if not self._left:
+            return None
+        one = len(self._left) == 1
+        return (f"{len(self._left)} temporary cop{'y' if one else 'ies'} of the files could not be "
+                f"deleted yet. LossLift tries again when it is closed.")
 
     # -- reading
 
@@ -530,12 +549,8 @@ class Session:
                     self._sample = self._sampler.prepare()  # already drawn: only its preview
                 else:
                     reading = self._reader(files, progress)
-                try:
-                    progress.check()
-                    account = Account(reading)
-                except BaseException:
-                    _discard_all(reading)
-                    raise
+                progress.check()
+                account = Account(reading)
         except Stopped:
             pass
         except Refused as refused:
@@ -545,8 +560,11 @@ class Session:
             says = "These files could not be read. Nothing was kept. Try them one at a time."
         with self._lock:
             if self._ended and account is not None:
-                account.close()
+                self._clear(account.close())
                 account = None
+            elif account is None:
+                stuck = self._clear(progress.staged)
+                says = " ".join(filter(None, (says, stuck))) or None
             self._account, self._error, self._progress = account, says, None
         if account is not None:
             self._draw(account)
@@ -579,19 +597,24 @@ class Session:
             if self._progress:
                 self._progress.stopped = True
             account, self._account = self._account, None
-            left = account.close() if account is not None else None
+            self._clear(account.close() if account is not None else [])
         self.settle(timeout)
         if self._pdf.acquire(timeout=timeout):
             self._sampler.discard()
             self._pdf.release()
-        return left is None and not (self._worker and self._worker.is_alive())
+        with self._lock:
+            self._clear()  # what the reader left, and once more what would not go
+            return not self._left and not (self._worker and self._worker.is_alive())
 
 
-def _discard_all(reading: Reading) -> None:
+def _discard(staged: Sequence[Any]) -> list[Any]:
+    """Delete staged copies, once each, and give back the ones still there."""
+    if not staged:
+        return []
     from core.ingest import discard
 
-    for staged in reading.staged.values():
-        discard(staged)
+    return [item for item in {id(item): item for item in staged}.values()
+            if not discard(item).gone]
 
 
 def _dropped(files: Any) -> list[Dropped]:

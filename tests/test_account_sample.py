@@ -107,6 +107,28 @@ def test_the_story_an_underwriter_is_told(read):
     assert outcomes[demo.WC_COPY] == "duplicate" and outcomes[demo.SCHEDULE] == "rejected"
 
 
+def test_the_carriers_own_columns_come_through(read):
+    view = read.view()
+    assert {name: d["recovery_column"] for name, d in files(view).items() if d["basis"]} == {
+        demo.WC: "Recovery", demo.AUTO: "Recovery", demo.GL_OLD: "RECOV",
+        demo.GL_NOW: "Recoveries", demo.GL_PRIOR: "Recoveries"}
+    assert files(view)[demo.WC]["basis"]["alae"] == "paid expense included"
+    item = view["attention"][0]
+    assert item["proof"].endswith("= 18,400.00. We read 68,400.00.")
+
+
+def test_a_term_is_printed_as_one_line_on_both_gl_reports(sample):
+    for name, words in ((demo.GL_NOW, "01/01/2025 to 01/01/2026"),
+                        (demo.GL_OLD, "01/01/2022 TO 01/01/2023")):
+        with pymupdf.open(sample.email_path.parent / "attachments" / name) as pdf:
+            printed = pdf[0].get_text("words")
+        first, to, last = next(
+            three for three in zip(printed, printed[1:], printed[2:])
+            if " ".join(word[4] for word in three) == words)
+        assert first[1] == last[1]
+        assert last[0] - to[2] < 8, name  # points: a space or so, not a column's gap
+
+
 def test_every_digital_claim_is_marked_on_its_page_and_no_scanned_one_is(read):
     assert demo.marked(read) == {demo.WC: (19, 19, 19), demo.AUTO: (15, 12, 12),
                                  demo.GL_OLD: (6, 6, 6),
@@ -130,7 +152,7 @@ def test_the_files_can_be_made_from_the_real_results(sample, fixed):
             assert len(pdf) == 1
             text = pdf[0].get_text()
         assert INSURED in text and ("504,361" if fixed else "554,361") in text
-        assert "in the workbook." not in text  # nothing was left off the page
+        assert "more in the workbook" not in text  # nothing was left off the page
 
 
 def test_the_page_prints_no_placeholder_and_no_second_insured(sample):

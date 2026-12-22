@@ -226,12 +226,6 @@ def _cells(sheet: Sheet, columns: Sequence[Column], values: Sequence[str], y: fl
 # Quillhaven Mutual: workers compensation, one section per term
 # --------------------------------------------------------------------------
 
-#: Indemnity and expense paid; the rest of the paid amount is medical.
-_WC_SPLIT = {
-    "QW22-0342": ("6320.00", "815.20"), "QW23-0317": ("17450.00", "2310.00"),
-    "QW24-0129": ("1980.00", "0"), "QW24-0290": ("4210.60", "390.00"),
-    "QW25-0170": ("3640.00", "275.00"), "QW26-0118": ("1755.45", "0"),
-}
 _NORTH_CAROLINA = {"QW22-0231", "QW23-0148", "QW24-0082", "QW24-0290", "QW25-0170", "QW26-0205"}
 
 _WC_COLUMNS = (
@@ -247,7 +241,7 @@ _TEAL, _PALE, _INK = (0.05, 0.31, 0.35), (0.90, 0.945, 0.945), (0.13, 0.16, 0.18
 
 
 def _wc_amounts(row: Row) -> tuple[Decimal, ...]:
-    indemnity, expense = (Decimal(value) for value in _WC_SPLIT.get(row.number, ("0", "0")))
+    indemnity, expense = (Decimal(value) for value in story_of.WC_SPLIT.get(row.number, ("0", "0")))
     return row.paid - indemnity - expense, indemnity, expense, *row.amounts
 
 
@@ -510,7 +504,7 @@ def _record(pdf: Path, recordings: Path) -> None:
 # --------------------------------------------------------------------------
 
 _LISTING = (
-    Column(36, "CLAIM NO"), Column(114, "DATE", upper="LOSS"), Column(184, "DATE", upper="REPORT"),
+    Column(36, "CLAIM NO"), Column(114, "DATE", upper="LOSS"), Column(180, "DATE", upper="REPORT"),
     Column(242, "CLAIMANT"), Column(358, "DESCRIPTION"), Column(552, "ST"),
     Column(626, "PAID", True, "TOTAL"), Column(676, "RESERVE", True, "O/S"),
     Column(712, "RECOV", True), Column(766, "INCURRED", True, "TOTAL"),
@@ -536,8 +530,10 @@ def general_liability_listing() -> bytes:
     y = 135.0
     for year, claims in _by_term(rows):
         sheet.write(36, y, "POLICY PERIOD:")
+        # One string to look at, and two cells to read: the second date stands
+        # a character after the first, where the next column starts.
         sheet.write(114, y, f"01/01/{year} TO")
-        sheet.write(184, y, f"01/01/{year + 1}")
+        sheet.write(_LISTING[2].x, y, f"01/01/{year + 1}")
         y += 18
         for row in claims:
             _cells(sheet, _LISTING, (
@@ -592,8 +588,7 @@ def general_liability_statement(raw: Sequence[tuple], valued: date, run: date) -
     sheet.rule(48, 744, 157, 0.5)
     y, terms = 176.0, _by_term(rows)
     for year, claims in terms:
-        for x, text in ((48, "Policy Term:"), (110, f"01/01/{year} to"),
-                        (172, f"01/01/{year + 1}")):
+        for x, text in ((48, "Policy Term:"), (110, _term(year))):
             sheet.write(x, y, text, bold=True, color=maroon, size=9)
         y += 17
         for index, row in enumerate(claims):
@@ -832,7 +827,7 @@ def story(view: Mapping[str, Any]) -> dict[str, Any]:
     """What an account says, without the ids and pages that depend on the layout."""
     names = {entry["id"]: entry["filename"] for entry in view["documents"]}
     drop = {"id", "attachment_id", "sha256", "document_id", "claim_row_id", "request_id", "page",
-            "row_id", "history"}
+            "row_id", "history", "recovery_column"}
 
     def plain(value: Any) -> Any:
         if isinstance(value, Mapping):
@@ -845,8 +840,9 @@ def story(view: Mapping[str, Any]) -> dict[str, Any]:
         "years", "line_totals", "account_total", "request_message")}
     kept["attention"] = [
         {key: re.sub(r"on page \d+", "on its page", str(item[key]))
-         for key in ("kind", "level", "title", "detail", "delta", "rule")}
+         for key in ("kind", "level", "title", "detail", "delta", "proof", "rule")}
         for item in view["attention"]]
+    kept["notes"] = [note["text"] for note in view["notes"]]
     kept["large"] = sorted((
         next(c["number"] for c in view["claims"]
              if (c["document_id"], c["row_id"]) == (ref["document_id"], ref["row_id"])),
@@ -856,7 +852,8 @@ def story(view: Mapping[str, Any]) -> dict[str, Any]:
         {key: claim[key] for key in (
             "number", "line", "carrier", "policy", "year", "date_of_loss", "date_reported",
             "status", "paid", "reserve", "recovery", "incurred", "valued_at", "development",
-            "method", "trusted", "dropped", "edits")}
+            "method", "trusted", "dropped", "edits", "paid_indemnity", "paid_medical",
+            "paid_expense")}
         | {"description": (claim["description"] or "").upper()}
         for claim in view["claims"]), key=lambda claim: (claim["number"], claim["valued_at"]))
     return kept

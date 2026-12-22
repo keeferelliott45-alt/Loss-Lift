@@ -109,12 +109,18 @@ WC_CLAIMS = (
     ("QW24-0290", (2024, 9, 9), 6, 12640.6, 0, 0, "Bram Ostrow", "Twisted knee stepping off roller"),
     ("QW24-0351", (2024, 11, 19), 1, 230, 0, 0, "Ivo Marchetti", "Insect sting, clinic visit only"),
     ("QW25-0044", (2025, 2, 11), 1, 1875.3, 0, 0, "Pell Granger", "Bruised foot, dropped jack stand"),
-    ("QW25-0170", (2025, 5, 28), 2, 9320, 6500, 0, "Halle Brandvold", "Herniated disc shovelling hot mix"),
+    ("QW25-0170", (2025, 5, 28), 2, 9320, 6500, 0, "Halle Brandvold", "Herniated disc shoveling hot mix"),
     ("QW25-0226", (2025, 8, 15), 0, 455.8, 0, 0, "Rune Adebayo", "Dehydration, treated and released"),
     ("QW26-0039", (2026, 2, 24), 1, 760, 0, 0, "Dov Hallinan", "Cut to forearm changing cutting edge"),
     ("QW26-0118", (2026, 5, 7), 3, 5210.45, 14000, 0, "Emeric Vance", "Fractured ankle in open trench"),
     ("QW26-0205", (2026, 9, 2), 1, 325, 900, 0, "Marit Szabo", "Wrist strain, hand raking asphalt"),
 )
+#: Indemnity and expense paid on a WC claim; the rest of its paid amount is medical.
+WC_SPLIT = {
+    "QW22-0342": ("6320.00", "815.20"), "QW23-0317": ("17450.00", "2310.00"),
+    "QW24-0129": ("1980.00", "0"), "QW24-0290": ("4210.60", "390.00"),
+    "QW25-0170": ("3640.00", "275.00"), "QW26-0118": ("1755.45", "0"),
+}
 AUTO_CLAIMS = (
     ("BA-220418-01", (2022, 4, 18), 2, 3480, 0, 0, "Lorna Tisdale", "Dump truck backed into parked car", 1),
     ("BA-220907-01", (2022, 9, 7), 1, 6125.9, 0, 1200, "Velmora Produce", "Sideswipe merging on interstate", 1),
@@ -181,6 +187,16 @@ def _read(rows, *, scanned: int | None = None, per_page: int = 12) -> list[Claim
     return claims
 
 
+def wc_claims() -> list[Claim]:
+    """The WC claims, whose carrier prints medical, indemnity and expense apart."""
+    claims = _read(WC_CLAIMS)
+    for one in claims:
+        one.paid_indemnity, one.paid_expense = map(Decimal, WC_SPLIT.get(
+            one.claim_number, ("0", "0")))
+        one.paid_medical = one.paid_total - one.paid_indemnity - one.paid_expense
+    return claims
+
+
 def correct(claim: Claim, field: str, value: Decimal) -> None:
     """What ``pipeline.apply_edits`` leaves on a claim after a person fixes one amount."""
     claim.original_values = {**claim.original_values, field: str(getattr(claim, field))}
@@ -200,7 +216,7 @@ def scenario_documents(*, corrected: bool = False) -> list[LossRunDocument]:
         correct(misread, "incurred_total", Decimal("18400.00"))
     five = [year(y) for y in range(2022, 2027)]
     return [
-        document("Quillhaven WC loss run 2022-2026.pdf", _read(WC_CLAIMS), document_id="doc-wc",
+        document("Quillhaven WC loss run 2022-2026.pdf", wc_claims(), document_id="doc-wc",
                  line=LineOfBusiness.WC, terms=five, valued=date(2026, 11, 30),
                  carrier="Quillhaven Mutual", policy="QWC-7741902", page_count=2),
         document("Dunmarrow auto losses.pdf", auto_claims, document_id="doc-auto",
@@ -254,7 +270,7 @@ def scenario_premiums() -> dict[str, Decimal]:
     """Typed premiums for every term but GL 2026."""
     amounts = {
         "GL": {2022: 61200, 2024: 68900, 2025: 74300},
-        "AUTO": {2022: 38400, 2023: 41150, 2024: 43900, 2025: 47600, 2026: 51250},
+        "AUTO": {2022: 78400, 2023: 81250, 2024: 84900, 2025: 88300, 2026: 91750},
         "WC": {2022: 52800, 2023: 55400, 2024: 57950, 2025: 60300, 2026: 63100},
     }
     return {term_key(line, *year(y)): Decimal(f"{value}.00")
@@ -263,7 +279,8 @@ def scenario_premiums() -> dict[str, Decimal]:
 
 #: How the sample is labelled wherever it is loaded.
 SAMPLE = {"account_label": "sample",
-          "sample_note": "Synthetic sample. One figure on a scanned page is planted wrong."}
+          "sample_note": "Synthetic sample. The scan was read from a recorded answer with "
+                         "one figure changed."}
 
 
 def scenario_request(**settings) -> HistoryRequest:

@@ -128,7 +128,7 @@ def test_the_same_pdf_in_two_emails_is_read_once():
     reading_files = progress.view()["files"]
     assert reading_files == [{"name": "x.pdf", "status": "Read, 2 claims"},
                              {"name": "y.pdf", "status": "The same file again, read once"}]
-    desk._discard_all(found)
+    desk._discard(list(found.staged.values()))
 
 
 def test_columns_nobody_knows_are_listed_and_never_guessed():
@@ -214,6 +214,66 @@ def test_stopping_while_a_file_is_read_deletes_what_was_staged(quiet_desk):
     threading.Timer(0.1, go.set).start()
     assert s.end() is True
     assert staged_in(quiet_desk) == []
+
+
+def stuck(monkeypatch, *names):
+    """Files that will not go, as on Windows while another program has them open."""
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name.startswith(".upload-") and self.exists():
+            raise PermissionError(13, "in use")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    return lambda: monkeypatch.setattr(Path, "unlink", real)
+
+
+def test_a_copy_that_would_not_go_is_kept_track_of_and_tried_again(quiet_desk, monkeypatch):
+    s, _ = opened(("a.pdf", loss_run_pdf(rows=claim_rows(2))))
+    release = stuck(monkeypatch)
+    said = s.handle({"type": "close"})["error"]["message"]
+    assert "1 temporary copy" in said and "tries again" in said
+    assert s.end() is False, "it is still there, so nobody may say it is gone"
+    assert len(staged_in(quiet_desk)) == 1
+    release()
+    assert s.end() is True and staged_in(quiet_desk) == []
+
+
+def test_a_copy_left_when_reading_failed_is_not_forgotten(quiet_desk, monkeypatch):
+    release = stuck(monkeypatch)
+
+    def broken(files, progress):
+        def run(source):
+            raise ValueError
+        return reading.read_files(files, progress, run)
+
+    s, state = opened(("a.pdf", loss_run_pdf(rows=claim_rows(2))), reader=broken)
+    assert state["screen"] == "intake" and "temporary cop" in state["error"]["message"]
+    assert s.end() is False and staged_in(quiet_desk)
+    release()
+    assert s.end() is True and staged_in(quiet_desk) == []
+
+
+def test_the_console_says_a_copy_is_left_only_when_one_is(monkeypatch, capsys):
+    from ui import __main__ as command
+
+    class Closed:
+        server_port, url = 1, "http://127.0.0.1:1/"
+
+        def serve_forever(self, poll_interval):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr("ui.server.open_server", lambda session, port: Closed())
+    monkeypatch.setattr(command.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(command, "_get_ready", lambda session: None)
+    for gone, says in ((True, "are deleted"), (False, "may be left")):
+        monkeypatch.setattr(Session, "end", lambda self, gone=gone: gone)
+        assert command.main(["--no-browser", "--port", "0"]) == 0
+        assert says in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------
@@ -369,6 +429,19 @@ def test_settings_recompute_and_refuse_nonsense(account):
                 {"lookback_years": 99}, {"max_age_days": True}, {"max_age_days": "60"}):
         refused(s.handle({**good, **bad}))
     assert s.handle({"type": "hello"})["view"] == view
+
+
+def test_half_a_character_in_a_name_or_a_typed_word_breaks_nothing(quiet_desk):
+    s, state = opened(("cut \ud83d.pdf", loss_run_pdf(rows=claim_rows(3), period=PERIOD)))
+    assert state["view"]["documents"][0]["filename"] == "cut \ufffd.pdf"
+    where = spot(state["view"], "loss_description")
+    answer = s.handle({"type": "edit", "nonce": "\udc00", **where, "value": "fell \ud83d here"})
+    assert answer["view"]["claims"][0]["description"] == "fell \ufffd here"
+    for event in ({"type": "export", "kind": "workbook"}, {"type": "export", "kind": "summary"},
+                  {"type": "export", "kind": "request", "message": "cut \ud83d"}):
+        assert s.handle(event)["download"]["b64"]
+    json.dumps(s.handle({"type": "hello"}), ensure_ascii=False).encode("utf-8")
+    s.end()
 
 
 def test_only_a_file_that_was_not_read_can_be_set_aside():

@@ -32,8 +32,9 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from core.loss_history import (
-    LINE_SHORT, BrokerRequest, day, listed, request_message,
+    LINE_SHORT, BrokerRequest, day, first_name, listed, request_message, year_spans,
 )
+from core.plain_text import whole_text
 from core.xlsx_safety import REDACTED_VALUE, RedactionPolicy, TextPolicy
 
 SHEETS = ("Loss history", "Claims", "Loss history for application", "Open items",
@@ -53,7 +54,7 @@ _HEAD = PatternFill("solid", fgColor="DCE7D9")
 _RULE = Side(style="thin", color="8A958D")
 _HAIR = Side(style="hair", color="C3CBC4")
 
-_STATES = {"current": "Current", "stale": "Too old", "review": "Needs review",
+_STATES = {"current": "Current", "stale": "Not currently valued", "review": "Needs review",
            "missing": "Not in the file", "not_expected": ""}
 _LEVELS = {"blocking": "Settle first", "ask": "Ask the broker", "watch": "Keep in view"}
 _STATUSES = {"clean": "Reconciled", "needs_review": "Needs review",
@@ -61,6 +62,8 @@ _STATUSES = {"clean": "Reconciled", "needs_review": "Needs review",
 _CLAIM_STATUS = {"OPEN": "Open", "REOPENED": "Reopened", "CLOSED": "Closed",
                  "CLOSED_PAID": "Closed, paid", "REPORT_ONLY": "Report only",
                  "UNKNOWN": NOT_PRINTED}
+_PAID_PARTS = (("paid_medical", "Paid medical"), ("paid_indemnity", "Paid indemnity"),
+               ("paid_expense", "Paid expense"))
 _WITHHELD_FIELDS = ("claimant_name", "loss_description")
 
 
@@ -74,6 +77,7 @@ class _Words:
 
     def __init__(self, view: Mapping[str, Any], results: Mapping[str, Any], redact: bool):
         self.redact = redact
+        self.sample_note = view["sample_note"]
         documents = [r.document for r in results.values()]
         self.policy = TextPolicy(
             redaction=RedactionPolicy.from_documents(documents) if redact else None)
@@ -91,9 +95,15 @@ class _Words:
         text = self._identity.scrub(value)
         return self.policy.redaction.scrub_name_tokens(text)
 
+    def message(self, value: str) -> str:
+        """The message to the broker. Its greeting is a name no document prints."""
+        if self.redact:
+            value = re.sub(r"^(Hello|Hi|Dear)\b[^,\n]*,", r"\1,", value.lstrip())
+        return self.quoted(value)
+
     def line(self, value: Any) -> str:
         """Text for the printed page, under the same policy as a cell."""
-        return " ".join(self.policy.prepare_text(str(value)).split())
+        return " ".join(self.policy.prepare_text(whole_text(str(value))).split())
 
 
 def identifying_values(view: Mapping[str, Any], documents: Iterable[Any]) -> tuple[str, ...]:
@@ -121,6 +131,10 @@ def _date(value: str | None) -> date | None:
     return None if value is None else date.fromisoformat(value)
 
 
+def _cents(value: str) -> str:
+    return f"{Decimal(value):,.2f}"
+
+
 def _percent(value: str | None) -> Decimal | None:
     return None if value is None else Decimal(value) / 100
 
@@ -140,7 +154,7 @@ def _line(value: str | None) -> str | None:
 
 def _state(cell: Mapping[str, Any]) -> str:
     if cell["state"] == "stale" and cell["age_days"] is not None:
-        return f"Too old ({cell['age_days']} days)"
+        return f"Not currently valued ({cell['age_days']} days)"
     if not cell["in_force"]:
         return _STATES[cell["state"]]
     held = "" if cell["state"] == "current" else f"{_STATES[cell['state']]}, "
@@ -159,10 +173,24 @@ def _heading(view: Mapping[str, Any], words: _Words) -> str:
 
 
 def _basis(view: Mapping[str, Any]) -> str:
+    """What the history covers, the age a run may be, and the terms past it."""
     settings = view["settings"]
+    late, count = [], 0
+    for line in view["lines"]:
+        years = {int(year["key"]) for year in view["years"] for term in year["cells"][line]["terms"]
+                 if term["age_days"] is None or term["age_days"] > settings["max_age_days"]}
+        if years:
+            late.append(f"{_line(line)} {year_spans(years)}")
+            count += len(years)
     return (f"Loss history as of {day(date.fromisoformat(settings['as_of']))}. "
-            f"{settings['lookback_years']} policy years; loss runs valued within "
-            f"{settings['max_age_days']} days.")
+            f"{settings['lookback_years']} policy years. Valuation standard: "
+            f"{settings['max_age_days']} days."
+            + (f" {listed(late)} {'does' if count == 1 else 'do'} not meet it." if late else ""))
+
+
+def _due_ratio(part: Mapping[str, Any]) -> Decimal | None:
+    """A term's loss ratio once it is over. Part of a term's losses has none in a file."""
+    return None if part["in_force"] else _percent(part["loss_ratio"])
 
 
 def _ratio_basis(view: Mapping[str, Any]) -> str:
@@ -188,7 +216,7 @@ class _Table:
         self.sheet, self.words, self.columns = sheet, words, columns
         self._put(1, 1, title, Font(name=_FONT, size=14, bold=True, color=_INK))
         self.row = 2
-        for text in lines:
+        for text in (words.sample_note, *lines):
             if text:
                 self._put(self.row, 1, text, Font(name=_FONT, size=10, color=_QUIET))
                 self.row += 1
@@ -217,6 +245,7 @@ class _Table:
 
     def _put(self, row: int, column: int, value: Any, font: Font) -> Any:
         cell = self.sheet.cell(row=row, column=column)
+        value = whole_text(value) if isinstance(value, str) else value
         self.words.policy.write(cell, value)
         cell.font = font
         return cell
@@ -306,8 +335,9 @@ def _history_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
             for part in (cell["terms"] or [cell]):
                 table.add([year["label"], _line(line), part["carrier"],
                            words.hidden(part["policy"]), _date(part["start"]), _date(part["end"]),
-                           _date(part["valued_at"]), *figures(part), None,
-                           _money(part["premium"]), _percent(part["loss_ratio"]), _state(part),
+                           _date(part["valued_at"]), *figures(part),
+                           _money(part["largest"]), _money(part["premium"]), _due_ratio(part),
+                           _state(part),
                            words.quoted(part["note"])],
                           red=(17,) if part["state"] in ("review", "missing", "stale") else ())
         table.add([year["label"], "All lines", None, None, _date(year["start"]),
@@ -322,10 +352,12 @@ def _history_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
     for name, total in (*totals, ("All lines", view["account_total"])):
         whole = name == "All lines"
         note = " ".join(filter(None, (metrics["incurred_note"], metrics["recovery_note"])))
-        table.add(["All years", name, *blank,
-                   *(figures(metrics) if whole else [total["claims"], total["open"], None, None,
-                                                     None, _money(total["incurred"])]),
-                   None, None, None, None, words.quoted(note) if whole else None], strong=whole)
+        gone = total["dropped_incurred"] and (
+            f"Latest runs {_cents(total['latest_runs_incurred'])} + "
+            f"{_cents(total['dropped_incurred'])} no longer listed.")
+        table.add(["All years", name, *blank, *figures(total), _money(total["largest"]),
+                   None, None, None, words.quoted(" ".join(filter(None, (
+                       gone, note if whole else None)))) or None], strong=whole)
         table.add([_EXPIRED, name, *blank, *[None] * 5, _money(total["incurred_expired"]), None,
                    _money(total["premium_expired"]), _percent(total["loss_ratio_expired"]), None,
                    words.quoted(total["note"])], strong=whole)
@@ -352,7 +384,10 @@ def _claims_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> N
         ("Reported", 12, "date"), ("Status", 13, "text")]
     # Redacted, the two personal columns are dropped, as in the document workbook.
     personal = [] if words.redact else [("Claimant", 22, "wrap"), ("Description", 38, "wrap")]
-    columns += personal + [
+    # A comp carrier prints what it paid in three parts. Others print none of them.
+    parts = [(name, heading) for name, heading in _PAID_PARTS
+             if any(claim[name] is not None for claim in view["claims"])]
+    columns += personal + [(heading, 12, "money") for _, heading in parts] + [
         ("Paid", 12, "money"), ("Reserve", 12, "money"), ("Recovery", 11, "money"),
         ("Incurred", 12, "money"), ("Valued", 12, "date"),
         ("Change since first valuation", 14, "money"), ("Source file", 36, "wrap"),
@@ -366,6 +401,7 @@ def _claims_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> N
             claim["carrier"], words.hidden(claim["policy"]), _date(claim["date_of_loss"]),
             _date(claim["date_reported"]), _CLAIM_STATUS[claim["status"]],
             *([] if words.redact else [claim["claimant"], claim["description"]]),
+            *(_money(claim[name]) for name, _ in parts),
             *(_money(claim[name]) for name in ("paid", "reserve", "recovery", "incurred")),
             _date(claim["valued_at"]), _money(claim["development"]),
             words.hidden(files.get(claim["document_id"])), claim["page"], claim["method"],
@@ -377,14 +413,16 @@ def _application_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words)
     files = {entry["id"]: entry["filename"] for entry in view["documents"]}
     table = _Table(sheet, words, "Loss history for application", [
         _basis(view),
-        "Subrogation is Y only where the loss run prints a recovery. "
-        "Check each row against the current application before use."], [
+        "Subrogation is Y only where the carrier's own column is called subrogation and shows "
+        "an amount. Any other recovery is under Recovery printed. Check each row against the current application before use."], [
         ("Date of occurrence", 13, "date"), ("Line", 11, "wrap"),
         ("Type or description of occurrence", 42, "wrap"), ("Date of claim", 13, "date"),
         ("Amount paid", 13, "money"), ("Amount reserved", 13, "money"),
-        ("Subrogation", 13, "text"), ("Open or closed", 13, "text"),
+        ("Subrogation", 13, "text"), ("Recovery printed", 13, "money"), ("Open or closed", 13, "text"),
         ("Claim number", 17, "wrap"), ("Source file", 40, "wrap"), ("Source page", 8, "count"),
         ("Check", 34, "wrap")])
+    subrogation = {entry["id"] for entry in view["documents"]
+                   if "subrog" in (entry["recovery_column"] or "").lower()}
     order = {line: index for index, line in enumerate(view["lines"])}
     for claim in sorted(_counted(view), key=lambda c: (order[c["line"]], c["date_of_loss"] or "",
                                                        c["number"])):
@@ -396,7 +434,8 @@ def _application_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words)
             words.hidden(claim["description"]) or NOT_PRINTED,
             _date(claim["date_reported"]) or NOT_PRINTED,
             _missing(_money(claim["paid"])), _missing(_money(claim["reserve"])),
-            NOT_PRINTED if recovery is None else "Y" if recovery else None, status,
+            "Y" if recovery and claim["document_id"] in subrogation else None,
+            _missing(recovery), status,
             claim["number"], words.hidden(files.get(claim["document_id"])), claim["page"],
             words.quoted(claim["note"])])
     table.finish()
@@ -409,13 +448,14 @@ def _missing(value: Decimal | None) -> Any:
 def _items_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> None:
     files = {entry["id"]: entry["filename"] for entry in view["documents"]}
     table = _Table(sheet, words, "Open items", [
-        "In the order to deal with them. The checks behind each item are listed under it."], [
+        "In the order to deal with them. The checks behind each item are listed under it. "
+        "Notes ask for nothing."], [
         ("#", 4, "count"), ("Priority", 15, "text"), ("Item", 50, "wrap"), ("Detail", 54, "wrap"),
         ("File", 36, "wrap"), ("Page", 6, "count"), ("Rule", 8, "text"),
         ("Printed or expected", 18, "value"), ("Read", 16, "value"), ("Difference", 13, "money")])
     for number, item in enumerate(view["attention"], start=1):
         table.add([number, _LEVELS[item["level"]], words.quoted(item["title"]),
-                   None if item["id"] == "notes" else words.quoted(item["detail"]),
+                   words.quoted(" ".join(filter(None, (item["detail"], item["proof"])))) or None,
                    words.hidden(files.get(item["document_id"])),
                    item["page"], item["rule"], _checked(item["expected"]),
                    _checked(item["actual"]), _checked(item["delta"])], strong=True)
@@ -436,11 +476,16 @@ def _items_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> No
                       quiet=True)
     if not view["attention"]:
         table.add([None, None, "Nothing is open.", *[None] * 7])
+    for index, note in enumerate(view["notes"]):
+        table.add([None, None if index else "Notes", words.quoted(note["text"]), None,
+                   words.hidden("; ".join(filter(None, map(files.get, note["document_ids"])))),
+                   note["findings"][0]["page"] if len(note["findings"]) == 1 else None,
+                   note["rule"], None, None, None], quiet=True)
     table.finish()
 
 
 def _request_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> None:
-    kinds = {"missing": "Not in the file", "stale": "Valued too long ago",
+    kinds = {"missing": "Not in the file", "stale": "Not currently valued",
              "dropped": "Claim no longer listed", "basis": "Basis not stated",
              "unread": "Could not be opened"}
     table = _Table(sheet, words, "Broker request", ["What to ask the broker for."], [
@@ -455,8 +500,8 @@ def _request_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
     if view["request_message"]:
         table.row += 1
         table.add([None, "Message to send", *[None] * 5], strong=True)
-        for text in filter(None, view["request_message"].split("\n")):
-            table.prose(words.quoted(text))
+        for text in filter(None, words.message(view["request_message"]).split("\n")):
+            table.prose(text)
         sheet.print_area = f"A1:G{table.row - 1}"
 
 
@@ -468,12 +513,13 @@ def _sources_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
         ("Policy", 16, "wrap"), ("Valued", 12, "date"), ("Days old", 6, "count"),
         ("Pages", 6, "count"), ("Loss runs", 6, "count"), ("Claims", 7, "count"),
         ("Read", 9, "text"), ("Carrier's total", 13, "money"), ("Our total", 13, "money"),
-        ("Total checked", 15, "text"), ("ALAE", 11, "text"), ("Deductible", 11, "text"),
+        ("Total checked", 15, "text"), ("ALAE", 14, "wrap"), ("Deductible", 11, "text"),
         ("Note", 36, "wrap"), ("SHA-256", 36, "wrap")])
     for entry in view["documents"]:
         tie = entry["tie"] or {"printed": None, "extracted": None, "field": None, "ties": True}
         note = " ".join(filter(None, [entry["reason"],
-                                      "Set aside by a reviewer." if entry["set_aside"] else None]))
+                                      "Set aside by a reviewer." if entry["set_aside"] else None,
+                                      (entry["basis"] or {}).get("alae_evidence")]))
         read = entry["status"] != "not_read"
         basis = entry["basis"] or {"alae": None, "deductible": None}
         table.add([
@@ -549,10 +595,12 @@ def request_text(view: Mapping[str, Any], results: Mapping[str, Any], *, redact:
             named = not any(item["id"] == "identity:insured" for item in view["attention"])
             message = request_message(view["account"]["name"] if named else None, [
                 BrokerRequest(id=r["id"], kind=r["kind"], text=r["text"])
-                for r in view["requests"] if r["id"] not in exclude])
+                for r in view["requests"] if r["id"] not in exclude],
+                first_name(view["account"]["sender"]))
+    message = words.message(whole_text(message))
     if message and subject and subject.strip():
-        message = f"Subject: {' '.join(subject.split())}\n\n{message}"
-    return words.policy.prepare_text(words.quoted(message))
+        message = f"Subject: {words.quoted(whole_text(' '.join(subject.split())))}\n\n{message}"
+    return words.policy.prepare_text(message)
 
 
 def export_name(kind: str, view: Mapping[str, Any]) -> str:
@@ -561,6 +609,7 @@ def export_name(kind: str, view: Mapping[str, Any]) -> str:
                     "acord": ("loss-history-for-application", "xlsx"),
                     "summary": ("account-summary", "pdf"),
                     "request": ("broker-request", "txt")}[kind]
+    stem = f"sample-{stem}" if view["account_label"] == "sample" else stem
     return f"losslift-{stem}-{view['settings']['as_of']}.{suffix}"
 
 
@@ -637,6 +686,10 @@ def summary_table(view: Mapping[str, Any]) -> list[list[str]]:
     totals = [view["line_totals"][line] for line in view["lines"]] + [view["account_total"]]
     return [
         ["All years, incurred", *(_shown_money(t["incurred"]) for t in totals)],
+        *([["  on the latest runs", *(_shown_money(t["latest_runs_incurred"]) for t in totals)],
+           ["  no longer listed", *(
+               _shown_money(t["dropped_incurred"]) if t["dropped_incurred"] else "" for t in totals)],
+           ] if any(t["dropped_incurred"] for t in totals) else []),
         ["Expired terms, incurred", *(_shown_money(t["incurred_expired"]) for t in totals)],
         ["Expired terms, premium", *(_shown_money(t["premium_expired"]) for t in totals)],
         ["Expired terms, loss ratio", *(
@@ -664,11 +717,15 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
                     bold=True)
         sheet.write(right, y, "Account loss summary", 9, color=quiet, right=True)
         y += 16
-        sheet.write(_MARGIN, y, _basis(view), 9, color=quiet)
+        sheet.write(_MARGIN, y, sheet.fit(_basis(view), right - _MARGIN, 9), 9, color=quiet)
         y += 13
         usable = view["account"]["status"] == "ready"
-        sheet.write(_MARGIN, y, words.line(words.quoted(view["account"]["status_label"])) + ".", 9,
-                    bold=True, color=quiet if usable else red)
+        status = words.line(words.quoted(view["account"]["status_label"])) + "."
+        sheet.write(_MARGIN, y, status, 9, bold=True, color=quiet if usable else red)
+        if view["sample_note"]:
+            room = right - _MARGIN - sheet.width(status, 9, True) - 16
+            sheet.write(right, y, sheet.fit(words.line(view["sample_note"]), room, 8), 8,
+                        color=quiet, right=True)
 
         # Years by line.
         lines = view["lines"]
@@ -716,11 +773,9 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
         for index, texts in enumerate(summary_table(view)):
             y += 12
             row([(text, {}) for text in (*texts, *(counts if index == 0 else ("", "")))], y,
-                bold=index in (0, 3))
+                bold=index == 0 or texts[0].endswith("ratio"))
         y += 14
         notes = [_ratio_basis(view), words.quoted(view["account_total"]["note"]),
-                 # Said already, by what the ratio leaves out, unless there is no total.
-                 words.quoted(metrics["incurred_note"]) if metrics["incurred"] is None else None,
                  "Whole dollars; the workbook has the cents."]
         if len(view["years"]) > len(years):
             notes.append(f"{len(view['years']) - len(years)} more rows are in the workbook.")
@@ -784,6 +839,10 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
             base += 4
             shown += 1
         rest = len(view["attention"]) - shown
+        if not rest and view["notes"] and base + 8 < floor:
+            count = len(view["notes"])
+            sheet.write(left, base + 4, f"{count} note{'' if count == 1 else 's'} on runs that tie "
+                        f"{'is' if count == 1 else 'are'} in the workbook.", 8, color=quiet)
         if not view["attention"]:
             sheet.write(left, base, "None.", 9, color=quiet)
         elif rest:

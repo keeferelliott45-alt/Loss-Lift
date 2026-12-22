@@ -21,9 +21,11 @@ the reason beside it, never a smaller number.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from email.utils import parseaddr
 from typing import Iterable, Mapping, Sequence
 
 from core.account import DISTINCT, AccountRollup, Appearance, ClaimHistory, Source, same_claim
@@ -96,6 +98,24 @@ def _name(value: str | None) -> str | None:
     return " ".join(value.upper().split()) if value and value.strip() else None
 
 
+def _marks(value: str | None) -> str | None:
+    """Only the letters and digits: ``GL-1`` and ``GL 1`` are written the same."""
+    return "".join(ch for ch in value.upper() if ch.isalnum()) or None if value else None
+
+
+#: Words a carrier's name is printed with on one run and without on the next.
+_COMPANY_WORDS = frozenset(
+    "THE INSURANCE INS COMPANY CO COMPANIES COS CORPORATION CORP INCORPORATED INC "
+    "LIMITED LTD LLC PLC GROUP GRP".split())
+
+
+def _carrier_marks(value: str | None) -> str | None:
+    if _name(value) is None:
+        return None
+    words = re.findall(r"[^\W_]+", value.upper().replace(".", "").replace("&", " AND "))
+    return " ".join(w for w in words if w not in _COMPANY_WORDS) or " ".join(words) or None
+
+
 def loss_ratio(incurred: Decimal | None, premium: Decimal | None) -> Decimal | None:
     """Incurred over premium as a percentage, one decimal; None without both."""
     if incurred is None or premium is None or premium <= 0:
@@ -151,14 +171,33 @@ class HistoryRequest:
 class Totals:
     """A sum of claims. A figure that cannot be given is None, with why."""
 
-    claims: int
-    open: int
+    #: None where the run gave no claims: not read is not none.
+    claims: int | None
+    open: int | None
     paid: Decimal | None
     reserve: Decimal | None
     recovery: Decimal | None
     incurred: Decimal | None
     largest: Decimal | None
     why: Mapping[str, str] = field(default_factory=dict)
+
+
+#: Why one claim may be counted twice, as a total that is withheld says it.
+TWICE = {
+    "overlap": "a claim number appears under two overlapping terms of one policy",
+    "renewal": "a loss on a renewal day is listed under both terms",
+    "names": "one claim number and date of loss is listed under two carrier or policy names",
+}
+
+
+@dataclass(frozen=True)
+class Dispute:
+    """What a run with the same valuation date says of a claim, where it differs."""
+
+    source: Source
+    #: None where that run covers the loss and does not list the claim at all.
+    claim: Claim | None
+    field: str | None = None
 
 
 @dataclass(frozen=True)
@@ -175,12 +214,19 @@ class HistoryClaim:
     dropped: bool
     #: The later run that covers the loss and does not list the claim.
     omitted_by: Source | None
-    #: Counted again under an overlapping term that may be the same policy.
-    twice: bool = False
+    #: Why it may be counted again under another term or name: a key of ``TWICE``.
+    twice: str | None = None
+    #: Another run valued the same day that says otherwise, and what it says.
+    disputed: tuple["Dispute", ...] = ()
 
     @property
     def claim(self):
         return self.history.current
+
+    @property
+    def trusted(self) -> bool:
+        """Read from clean runs that agree, and certain to be counted once."""
+        return self.history.trusted and not self.twice and not self.disputed
 
     @property
     def year_key(self) -> str:
@@ -244,10 +290,17 @@ class TermRow:
     in_force: bool
     expired: bool
     notes: tuple[str, ...]
+    #: Shares time with another stated term that may be the same policy.
+    overlaps: bool = False
 
     @property
     def policy_year(self) -> int:
         return self.start.year
+
+    @property
+    def unread(self) -> bool:
+        """The run that decides this term gave no claims at all."""
+        return not self.source.claims
 
     @property
     def months(self) -> int | None:
@@ -317,6 +370,14 @@ class LineTotal:
     loss_ratio: Decimal | None
     #: What the ratio leaves out, and whether what is in it is settled.
     note: str
+    #: The total in two parts: what the latest runs list, and what they no longer do.
+    latest_runs_incurred: Decimal | None = None
+    dropped_incurred: Decimal | None = None
+    dropped_count: int = 0
+    #: Nothing in it is under review.
+    confirmed: bool = False
+    #: Confirmed, and nothing missing, stale or dropped either.
+    final: bool = False
 
 
 @dataclass(frozen=True)
@@ -335,6 +396,8 @@ class BrokerRequest:
     id: str
     kind: str  # missing | stale | dropped | basis | unread
     text: str
+    #: The ask in a few words, for a list.
+    label: str = ""
     carrier: str | None = None
     line: str | None = None
     policy: str | None = None
@@ -386,19 +449,27 @@ class LossHistory:
 # --------------------------------------------------------------------------
 
 
-def total_claims(claims: Iterable[HistoryClaim], currencies: Mapping[int, str]) -> Totals:
-    """Add claims up, refusing any figure that would not mean what it says."""
+def total_claims(claims: Iterable[HistoryClaim], currencies: Mapping[int, str],
+                 unread: Iterable[Source] = ()) -> Totals:
+    """Add claims up, refusing any figure that would not mean what it says.
+
+    ``unread`` are runs that belong in the sum and gave no claims. Whether they
+    list none or were not read is not known, so the sum is not either.
+    """
     claims = list(claims)
+    unread = list(dict.fromkeys(source.source_filename for source in unread))
     why: dict[str, str] = {}
     sums: dict[str, Decimal | None] = {}
     blocked = None
     if any(c.history.uncertain for c in claims):
         blocked = ("some claims may be one claim counted twice, because a run does not "
                    "print its carrier or policy")
-    elif any(c.twice for c in claims):
-        blocked = "a claim number appears under two overlapping terms of one policy"
+    elif twice := next((c.twice for c in claims if c.twice), None):
+        blocked = f"{TWICE[twice]}, and may be counted twice"
     elif len({currencies[id(c)] for c in claims}) > 1:
         blocked = "the claims are in more than one currency"
+    elif unread:
+        blocked = f"no claims were read from {listed(unread)}"
     for name in MONEY:
         values = [getattr(c.claim, f"{name}_total") for c in claims]
         absent = sum(1 for value in values if value is None)
@@ -411,12 +482,13 @@ def total_claims(claims: Iterable[HistoryClaim], currencies: Mapping[int, str]) 
         else:
             sums[name] = sum(values, Decimal("0"))
     incurred = [c.claim.incurred_total for c in claims]
+    nothing = bool(unread) and not claims
     return Totals(
-        claims=len(claims),
-        open=sum(1 for c in claims
-                 if c.claim.claim_status in (ClaimStatus.OPEN, ClaimStatus.REOPENED)),
+        claims=None if nothing else len(claims),
+        open=None if nothing else sum(
+            1 for c in claims if c.claim.claim_status in (ClaimStatus.OPEN, ClaimStatus.REOPENED)),
         # With one amount unread, the largest one seen may not be the largest.
-        largest=None if None in incurred else max(incurred, default=None),
+        largest=None if None in incurred or unread else max(incurred, default=None),
         why=why,
         **sums,
     )
@@ -438,7 +510,7 @@ def _ratio_over(terms: Sequence[TermRow], totals: Totals | None) -> tuple[Decima
 
 def _line_total(terms: Sequence[TermRow], claims: Sequence[HistoryClaim],
                 currencies: Mapping[int, str], years: Sequence[YearRow],
-                lines: Sequence[str]) -> LineTotal:
+                lines: Sequence[str], unread: Sequence[Source]) -> LineTotal:
     """The totals row for some lines: all their claims, and the expired ratio."""
     used = [t for t in terms if t.expired and t.loss_ratio is not None]
     incurred = (total_claims([c for t in used for c in t.claims], currencies).incurred
@@ -471,14 +543,27 @@ def _line_total(terms: Sequence[TermRow], claims: Sequence[HistoryClaim],
         if held:
             found = {t.policy_year for t in held}
             notes.append(f"{year_spans(found)} term{'' if len(held) == 1 else 's'} {says}.")
+    totals = total_claims(claims, currencies, unread)
+    if "incurred" in totals.why:
+        notes.insert(0, totals.why["incurred"])
     if used and incurred is None:
         notes.insert(0, "No loss ratio: the terms are in more than one currency.")
     strays = sum(1 for c in claims if c.stray)
     if strays:
         notes.append(f"{_plural(strays, 'claim')} not in any one stated term.")
     notes += each("still under review", of(t for t in used if t.state == REVIEW))
-    return LineTotal(totals=total_claims(claims, currencies), premium=premium, incurred=incurred,
-                     loss_ratio=loss_ratio(incurred, premium), note=" ".join(notes))
+    gone = [c.claim.incurred_total for c in claims if c.dropped]
+    dropped = sum(gone, Decimal("0")) if gone and totals.incurred is not None else None
+    held = {year.cells[line].state for year in years for line in lines}
+    confirmed = REVIEW not in held and not unread
+    return LineTotal(
+        totals=totals, premium=premium, incurred=incurred,
+        loss_ratio=loss_ratio(incurred, premium), note=" ".join(notes),
+        latest_runs_incurred=(None if totals.incurred is None
+                              else totals.incurred - (dropped or Decimal("0"))),
+        dropped_incurred=dropped, dropped_count=len(gone), confirmed=confirmed,
+        final=confirmed and not gone and totals.incurred is not None
+        and not held & {MISSING, STALE})
 
 
 # --------------------------------------------------------------------------
@@ -506,6 +591,13 @@ def _different_policies(one: Source, other: Source) -> bool:
     """Whether two runs name different carriers or different policies."""
     pairs = ((_name(one.carrier), _name(other.carrier)),
              (_name(one.policy_number), _name(other.policy_number)))
+    return any(None not in pair and pair[0] != pair[1] for pair in pairs)
+
+
+def _unlike(one: Source, other: Source) -> bool:
+    """Whether two runs name different policies however the names are written."""
+    pairs = ((_carrier_marks(one.carrier), _carrier_marks(other.carrier)),
+             (_marks(one.policy_number), _marks(other.policy_number)))
     return any(None not in pair and pair[0] != pair[1] for pair in pairs)
 
 
@@ -561,6 +653,7 @@ class _Term:
     claims: list[HistoryClaim] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     unsettled: bool = False
+    overlaps: bool = False
 
     @property
     def deciding(self) -> Source:
@@ -593,7 +686,7 @@ def _overlaps(terms: Sequence[_Term]) -> list[tuple[_Term, _Term]]:
         (one, other)
         for i, one in enumerate(terms) for other in terms[i + 1:]
         if one.line == other.line and one.start < other.end and other.start < one.end
-        and not _different_policies(one.deciding, other.deciding)
+        and not _unlike(one.deciding, other.deciding)
     ]
 
 
@@ -609,6 +702,8 @@ def _omitting_run(account: AccountRollup, history: ClaimHistory) -> Source | Non
     for source in account.sources:
         if (source.document_id, source.run_id) == (last.document_id, last.run_id):
             seen = True
+            continue
+        if not source.claims:  # it gave no claims at all, so its silence says nothing
             continue
         loss = history.current.date_of_loss
         if not seen or loss is None or not any(s <= loss <= e for s, e in source.terms):
@@ -635,6 +730,10 @@ def _place_claims(account: AccountRollup, lines: Mapping[tuple[str, str | None],
         if latest.term is not None:
             home = next(t for t in terms if t.line == line and (t.start, t.end) == latest.term
                         and any(s is source for s in t.sources))
+        disputed = _disputes(account, history, source, lines)
+        omitted_by = _omitting_run(account, history) if id(history) in dropped else None
+        if any(d.claim is None and d.source is omitted_by for d in disputed):
+            omitted_by = None  # it is no later than the run that lists the claim
         loss = latest.claim.date_of_loss
         covered = loss is not None and any(s <= loss <= e for s, e in source.terms)
         claim = HistoryClaim(
@@ -642,24 +741,93 @@ def _place_claims(account: AccountRollup, lines: Mapping[tuple[str, str | None],
             term_key=home.key if home else None,
             stray=None if home else UNRESOLVED if covered else OUTSIDE,
             policy_year=home.start.year if home else None,
-            dropped=id(history) in dropped,
-            omitted_by=_omitting_run(account, history) if id(history) in dropped else None,
+            dropped=omitted_by is not None, omitted_by=omitted_by, disputed=disputed,
         )
         placed.append(claim)
     return placed
 
 
-def _twice(claims: Sequence[HistoryClaim],
-           overlaps: Sequence[tuple[_Term, _Term]]) -> set[int]:
-    """Claims whose number also sits in an overlapping term of what may be one policy."""
-    found: set[int] = set()
-    for one, other in overlaps:
-        mine = [c for c in claims if c.term_key == one.key]
-        theirs = [c for c in claims if c.term_key == other.key]
-        for a in mine:
-            for b in theirs:
-                if a.history.claim_number == b.history.claim_number:
-                    found |= {id(a), id(b)}
+def _disputes(account: AccountRollup, history: ClaimHistory, source: Source,
+              lines: Mapping[tuple[str, str | None], str]) -> tuple[Dispute, ...]:
+    """Runs valued the same day as a claim's latest one that say something else of it.
+
+    Neither is the newer, and the account keeps whichever file sorts last.
+    An amount only one of them prints is not a difference.
+    """
+    now = history.current
+    found = []
+    for other in account.sources:
+        if other is source or other.valuation_date != source.valuation_date or not other.claims:
+            continue
+        rows = [a.claim for a in history.appearances
+                if (a.document_id, a.run_id) == (other.document_id, other.run_id)]
+        if rows:
+            field = next((name for name in _COMPARED
+                          if (one := getattr(now, name)) not in (None, ClaimStatus.UNKNOWN)
+                          and (two := getattr(rows[-1], name)) not in (None, ClaimStatus.UNKNOWN)
+                          and one != two), None)
+            if field is not None:
+                found.append(Dispute(other, rows[-1], field))
+            continue
+        loss = now.date_of_loss
+        if (loss is None or not any(s <= loss <= e for s, e in other.terms)
+                or not _one_line(lines[(source.document_id, source.run_id)],
+                                 lines[(other.document_id, other.run_id)])
+                or any(_marks(c.claim_number) == _marks(now.claim_number) for c in other.claims)):
+            continue
+        probe = Appearance(other.document_id, other.source_filename, other.carrier,
+                           other.valuation_date, now, other.run_id, other.policy_number,
+                           other.term_of(now))
+        if same_claim(history.appearances[-1], probe) != DISTINCT:
+            found.append(Dispute(other, None))
+    return tuple(found)
+
+
+_COMPARED = ("incurred_total", "paid_total", "reserve_total", "recovery_total", "claim_status",
+             "date_of_loss")
+
+
+def _one_line(one: str, other: str) -> bool:
+    return one == other or UNSTATED_LINE in (one, other)
+
+
+def _twice(claims: Sequence[HistoryClaim], terms: Mapping[str, _Term]) -> dict[int, str]:
+    """Claims that may be one claim counted twice, by identity, with why.
+
+    The account keeps two rows apart when their runs name different carriers,
+    policies or terms, compared letter by letter. One number with one date of
+    loss on two runs is still very likely one claim: a name written two ways,
+    a policy renumbered, a loss on the day one term ends and the next begins.
+    It is never merged here; the figures it is in are withheld.
+    """
+    numbered: dict[str, list[HistoryClaim]] = {}
+    for claim in claims:
+        if (number := _marks(claim.history.claim_number)) is not None:
+            numbered.setdefault(number, []).append(claim)
+    found: dict[int, str] = {}
+    for held in numbered.values():
+        for i, one in enumerate(held):
+            for other in held[i + 1:]:
+                if one.source is other.source or not _one_line(one.line, other.line):
+                    continue
+                if one.history.uncertain and other.history.uncertain:
+                    continue  # the account has said so already
+                mine, theirs = terms.get(one.term_key or ""), terms.get(other.term_key or "")
+                shared = (mine is None or theirs is None
+                          or (mine.start < theirs.end and theirs.start < mine.end))
+                dates = one.claim.date_of_loss, other.claim.date_of_loss
+                alike = not _unlike(one.source, other.source)
+                if None in dates or dates[0] != dates[1]:
+                    # Some carriers number each term from one, so without the
+                    # date it takes the same policy and the same time.
+                    if not alike or not (shared or None in dates):
+                        continue
+                why = ("renewal" if not shared else
+                       "overlap" if mine is not None and theirs is not None
+                       and (mine.start, mine.end) != (theirs.start, theirs.end) and alike
+                       else "names")
+                found.setdefault(id(one), why)
+                found.setdefault(id(other), why)
     return found
 
 
@@ -706,15 +874,25 @@ def _finish_term(term: _Term, request: HistoryRequest, currencies: Mapping[int, 
     if gone:
         notes.append(f"Includes {_plural(gone, 'claim')} the latest run no longer lists, "
                      f"at the last value seen.")
-    totals = total_claims(term.claims, currencies)
+    disputed = [c for c in term.claims if c.disputed]
+    if disputed:
+        review = True
+        when = (f"valued {day(disputed[0].source.valuation_date)}"
+                if disputed[0].source.valuation_date else "with no valuation date")
+        notes.append(f"Two runs {when} disagree on "
+                     f"{listed([c.history.claim_number for c in disputed[:4]])}"
+                     f"{'' if len(disputed) <= 4 else f' and {len(disputed) - 4} more'}.")
+    totals = total_claims(term.claims, currencies, () if source.claims else (source,))
+    if not source.claims:
+        review = True
     if "incurred" in totals.why:
         notes.append(totals.why["incurred"])
     premium = request.premiums.get(term.key)
     if premium == 0:
         notes.append("The premium entered is zero, so there is no loss ratio.")
-    elif review and loss_ratio(totals.incurred, premium) is not None:
-        notes.append("The loss ratio uses figures still under review.")
     in_force = term.start <= request.as_of < term.end
+    if review and not in_force and loss_ratio(totals.incurred, premium) is not None:
+        notes.append("The loss ratio uses figures still under review.")
     named = [s for s in reversed(term.sources) if s.carrier]
     policies = [s for s in reversed(term.sources) if s.policy_number]
     row = TermRow(
@@ -725,12 +903,12 @@ def _finish_term(term: _Term, request: HistoryRequest, currencies: Mapping[int, 
         state=REVIEW if review else STALE if stale else CURRENT,
         age_days=age, stale=stale, claims=tuple(term.claims), totals=totals,
         premium=premium, in_force=in_force, expired=term.end <= request.as_of,
-        notes=tuple(notes),
+        notes=tuple(notes), overlaps=term.overlaps,
     )
     if not in_force or row.months is None or row.loss_ratio is None:
         return row
-    return replace(row, notes=(*notes, f"The loss ratio sets {_plural(row.months, 'month')} of "
-                                       f"losses against the full term's premium."))
+    return replace(row, notes=(*notes, f"The premium is for the full term, and the losses are "
+                                       f"for {_plural(row.months, 'month')} of it."))
 
 
 # --------------------------------------------------------------------------
@@ -789,7 +967,7 @@ def _line_gaps(terms: Sequence[_Term]) -> list[Gap]:
 
 def _cell(line: str, terms: Sequence[TermRow], currencies: Mapping[int, str]) -> Cell:
     claims = tuple(c for term in terms for c in term.claims)
-    totals = total_claims(claims, currencies)
+    totals = total_claims(claims, currencies, [t.source for t in terms if t.unread])
     premium, ratio = _ratio_over(terms, totals)
     notes = list(dict.fromkeys(note for term in terms for note in term.notes))
     if len(terms) > 1:
@@ -819,14 +997,15 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
     overlaps = _overlaps(drafts)
     for one, other in overlaps:
         for term, against in ((one, other), (other, one)):
-            term.unsettled = True
-            term.notes.append(f"Overlaps the term {day(against.start)} to {day(against.end)}, "
-                              f"which may be the same policy.")
+            term.unsettled = term.overlaps = True
+            term.notes.append(
+                "The same term is stated again under another name that may be the same policy."
+                if (term.start, term.end) == (against.start, against.end) else
+                f"Overlaps the term {day(against.start)} to {day(against.end)}, "
+                f"which may be the same policy.")
     claims = _place_claims(account, lines_by_run, drafts)
-    doubled = _twice(claims, overlaps)
-    if doubled:
-        claims = [HistoryClaim(**{**c.__dict__, "twice": True}) if id(c) in doubled else c
-                  for c in claims]
+    doubled = _twice(claims, {term.key: term for term in drafts})
+    claims = [replace(c, twice=doubled[id(c)]) if id(c) in doubled else c for c in claims]
     currencies = {id(c): c.currency or documents[c.source.document_id].currency for c in claims}
     by_key = {term.key: term for term in drafts}
     home: dict[int, str | None] = {}
@@ -834,6 +1013,7 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
         home[id(claim.history)] = claim.term_key
         if claim.term_key is not None:
             by_key[claim.term_key].claims.append(claim)
+            by_key[claim.term_key].unsettled |= claim.twice is not None
 
     def elsewhere(term: _Term) -> int:
         """Claims the deciding run lists in this term that are counted in another."""
@@ -914,7 +1094,8 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
         spans = [(t.start, t.end) for t in mine] or [
             span for line in lines if (span := _expected_span(stated[line], number))]
         within = tuple(c for t in mine for c in t.claims)
-        totals = total_claims(within, currencies) if mine else None
+        totals = (total_claims(within, currencies, [t.source for t in mine if t.unread])
+                  if mine else None)
         premium, ratio = _ratio_over(mine, totals)
         notes = []
         silent = [LINE_SHORT[line] for line, cell in cells.items() if cell.state == MISSING]
@@ -950,14 +1131,17 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
             notes=(why,),
         ))
 
+    unread = {line: [*(t.source for t in terms if t.line == line and t.unread),
+                     *(s for s in termless[line] if not s.claims)] for line in lines}
     line_totals = {line: _line_total(
         [t for t in terms if t.line == line], [c for c in claims if c.line == line],
-        currencies, years, [line]) for line in lines}
+        currencies, years, [line], unread[line]) for line in lines}
     keys = {term.key for term in terms}
     return LossHistory(
         name=account.name, request=request, lines=lines, years=tuple(years),
         terms=tuple(terms), claims=tuple(claims), line_totals=line_totals,
-        account_total=_line_total(terms, claims, currencies, years, lines),
+        account_total=_line_total(terms, claims, currencies, years, lines,
+                                  [s for line in lines for s in unread[line]]),
         years_required=sum(1 for year in years if year.required),
         years_complete=sum(1 for year in years if year.complete),
         gaps=tuple(gaps),
@@ -983,6 +1167,26 @@ def _who(line: str, carrier: str | None = None, policy: str | None = None) -> st
     return ", ".join(parts)
 
 
+def _either_side(terms: Sequence[TermRow], line: str, years: Sequence[int]) -> list[str]:
+    """The carriers with a stated term before and after every one of these years.
+
+    Empty unless each year has a named carrier on both sides.
+    """
+    found: dict[str, str] = {}
+    mine = [t for t in terms if t.line == line]
+    for number in years:
+        before = max((t for t in mine if t.policy_year < number), default=None,
+                     key=lambda t: t.start)
+        after = min((t for t in mine if t.policy_year > number), default=None,
+                    key=lambda t: t.start)
+        for term in (before, after):
+            if term is None or not term.carrier:
+                return []
+            found.setdefault(_carrier_marks(term.carrier) or term.carrier,
+                             " ".join(term.carrier.split()))
+    return list(found.values())
+
+
 def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str, range],
               missing: Mapping[str, list[int]], gaps: Sequence[Gap],
               termless: Mapping[str, list[Source]], terms: Sequence[TermRow],
@@ -994,9 +1198,15 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
         wanted = missing[line]
         if wanted:
             term = year_spans(wanted, labels.get)
+            one = len(wanted) == 1
+            writers = _either_side(terms, line, wanted)
             found.append(BrokerRequest(
                 id=f"missing:{line}", kind="missing", line=line, term=term, years=tuple(wanted),
-                text=(f"{_who(line)}, policy {'year' if len(wanted) == 1 else 'years'} {term}: "
+                label=f"{LINE_SHORT[line]} {term} loss run{'' if one else 's'}",
+                text=(f"{_who(line)}: did {' or '.join(writers)} write {term}? If so please send "
+                      f"{'that term' if one else 'those terms'}, currently valued. If not, please "
+                      f"name the carrier or confirm no coverage was in force.") if writers else (
+                      f"{_who(line)}, policy {'year' if len(wanted) == 1 else 'years'} {term}: "
                       f"please send a currently valued loss run or written confirmation that "
                       f"no coverage was in force."),
             ))
@@ -1004,7 +1214,7 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
             term = f"{day(gap.start)} to {day(gap.end)}"
             found.append(BrokerRequest(
                 id=f"gap:{line}:{gap.start.isoformat()}", kind="missing", line=line, term=term,
-                years=(gap.start.year,),
+                years=(gap.start.year,), label=f"{LINE_SHORT[line]} {term} loss run",
                 text=(f"{_who(line)}, {term}: please send a currently valued loss run or "
                       f"written confirmation that no coverage was in force."),
             ))
@@ -1012,6 +1222,8 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
             found.append(BrokerRequest(
                 id=f"term:{source.document_id}:{source.run_id or ''}", kind="missing",
                 carrier=source.carrier, line=line, policy=source.policy_number, source=source,
+                label=f"Terms on the {LINE_SHORT[line]} run"
+                      + (f" from {' '.join(source.carrier.split())}" if source.carrier else ""),
                 text=(f"{_who(line, source.carrier, source.policy_number)}: the loss run does "
                       f"not print a policy term. Please confirm which terms it covers."),
             ))
@@ -1033,6 +1245,7 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
             id=f"stale:{document_id}:{run_id or ''}:{line}", kind="stale",
             carrier=first.carrier, line=line, policy=first.policy, term=label,
             years=tuple(dict.fromkeys(t.policy_year for t in held)), source=source,
+            label=f"Current {LINE_SHORT[line]} {label} run{'' if len(held) == 1 else 's'}",
             text=(f"{_who(line, first.carrier, first.policy)}, {label}: {has}. Please send one "
                   f"valued on or after {day(request.oldest_valuation)}."),
         ))
@@ -1062,6 +1275,9 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
                                    if c.policy_year is not None})) or None,
             years=tuple(sorted({c.policy_year for c in held if c.policy_year is not None})),
             source=later, claims=tuple(held),
+            label="What happened to " + (listed([c.history.claim_number for c in held])
+                                         if len(held) < 4 else
+                                         f"{len(held)} {LINE_SHORT[first.line]} claims"),
             text=(f"{_who(first.line, first.source.carrier, first.source.policy_number)}: "
                   f"{'claims' if many else 'claim'} {listed(named)} {'are' if many else 'is'} on "
                   f"{seen_on} but not on {gone_from}. Please ask the carrier whether "
@@ -1085,6 +1301,28 @@ def stated_basis(claims: Iterable[Claim]) -> tuple[AlaeTreatment, DeductibleBasi
             deductible.pop() if len(deductible) == 1 else DeductibleBasis.UNKNOWN)
 
 
+def expense_in_paid(claims: Iterable[Claim]) -> str | None:
+    """How a run's own figures show that its paid total includes expense, or None.
+
+    Only where it prints an expense column and the paid parts add to the paid
+    total on every row, one of them with an expense above zero. It says
+    nothing of reserves, and it is evidence shown beside the run: the claims
+    keep saying the treatment is not stated.
+    """
+    claims = list(claims)
+    parts = [name for name in ("paid_indemnity", "paid_medical", "paid_expense")
+             if any(getattr(c, name) is not None for c in claims)]
+    if "paid_expense" not in parts or len(parts) < 2 or not any(c.paid_expense for c in claims):
+        return None
+    for claim in claims:
+        amounts = [getattr(claim, name) for name in parts]
+        if claim.paid_total is None or None in amounts or sum(amounts) != claim.paid_total:
+            return None
+    names = listed([name.removeprefix("paid_") for name in parts])
+    return (f"Paid {names} add to total paid on "
+            f"{'its one row' if len(claims) == 1 else f'all {len(claims)} rows'}.")
+
+
 def _basis_request(sources: Sequence[Source]) -> list[BrokerRequest]:
     """One question for the account, naming the carriers whose runs do not say."""
     alae: dict[str, None] = {}
@@ -1092,28 +1330,60 @@ def _basis_request(sources: Sequence[Source]) -> list[BrokerRequest]:
     for source in sources:
         who = " ".join((source.carrier or source.source_filename).split())
         says_alae, says_deductible = stated_basis(source.claims)
-        if says_alae is AlaeTreatment.UNKNOWN:
+        if says_alae is AlaeTreatment.UNKNOWN and expense_in_paid(source.claims) is None:
             alae[who] = None
         if says_deductible is DeductibleBasis.UNKNOWN:
             deductible[who] = None
-    expense = "the amounts include allocated loss adjustment expense (ALAE)"
-    asks = ([(alae, f"{expense}, and whether they are gross or net of the deductible")]
-            if list(alae) == list(deductible) else
-            [(alae, expense), (deductible, "the amounts are gross or net of the deductible")])
+    expense, net = ("the amounts include allocated loss adjustment expense (ALAE)",
+                    "the amounts are gross or net of the deductible")
+    if list(alae) == list(deductible):
+        asks = [(alae, f"{expense}, and whether they are gross or net of the deductible")]
+    elif alae and set(alae) < set(deductible):
+        asks = [(deductible, f"{net}, and for {listed(list(alae))} whether they include "
+                             f"allocated loss adjustment expense (ALAE)")]
+    else:
+        asks = [(alae, expense), (deductible, net)]
     said = [f"{listed(list(who))}: please confirm whether {what}." for who, what in asks if who]
     if not said:
         return []
     named = {" ".join(s.carrier.split()) for s in sources if s.carrier}
     return [BrokerRequest(
         id="basis", kind="basis", text=" ".join(said),
+        label=("ALAE and deductible basis" if alae and deductible else
+               "ALAE basis" if alae else "Deductible basis"),
         carrier=", ".join(who for who in {**alae, **deductible} if who in named) or None)]
 
 
-def request_message(insured: str | None, requests: Sequence[BrokerRequest]) -> str:
+#: Words that make a sender's display name a business or a mailbox, not a person.
+_NOT_A_PERSON = _COMPANY_WORDS | frozenset(
+    "AGENCY AGENCIES AND ASSOCIATES BROKERAGE BROKERS BROKER CLIENT COMMERCIAL DESK LINES "
+    "MAIL OFFICE PARTNERS REPLY RISK SERVICE SERVICES SOLUTIONS SUBMISSIONS SUPPORT TEAM "
+    "UNDERWRITING".split())
+
+
+def first_name(sender: str | None) -> str | None:
+    """The sender's first name, where the email gives a person's name. Never guessed."""
+    said = " ".join(parseaddr(sender or "")[0].split())
+    last, comma, first = said.partition(",")
+    words = said.split() if not comma else [*first.split(), *last.split()]
+    if not 2 <= len(words) <= 4 or any(
+            not re.fullmatch(r"[^\W\d_](?:[^\W\d_]|['\u2019.-])*", word) or word.upper() in _NOT_A_PERSON
+            for word in words):
+        return None
+    name = words[0]
+    if len(name) < 2 or "." in name:  # an initial or a title
+        return None
+    return name.title() if name.isupper() else name
+
+
+def request_message(insured: str | None, requests: Sequence[BrokerRequest],
+                    name: str | None = None) -> str:
     """The list as a message to paste into a reply. Empty when nothing is needed."""
     if not requests:
         return ""
     whose = f" for {' '.join(insured.split())}" if insured else ""
-    items = "\n".join(f"{n}. {' '.join(r.text.split())}" for n, r in enumerate(requests, start=1))
-    return (f"Hello,\n\nThank you for the submission{whose}. To complete the loss history, "
-            f"could you please help with the following:\n\n{items}\n\nThank you.")
+    items = "\n\n".join(f"{n}. {' '.join(r.text.split())}"
+                        for n, r in enumerate(requests, start=1))
+    return (f"Hello{f' {name}' if name else ''},\n\nThank you for the submission{whose}. To "
+            f"complete the loss history, could you please help with the following:\n\n{items}"
+            f"\n\nThank you.")

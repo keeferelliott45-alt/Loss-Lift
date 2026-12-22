@@ -19,6 +19,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from core.plain_text import whole_text
+
 MAX_FILES = 25
 MAPPING_REASON = (
     "Its columns are not ones LossLift knows, and it does not guess. Match them once in the "
@@ -138,7 +140,7 @@ def _read(files: Sequence[Dropped], progress: Progress, run: Callable[[Any], Any
 
     def attach(item: Dropped, **facts: Any) -> Attachment:
         position = len(submission.attachments) + 1
-        name, _ = safe_display_name(item.name, position)
+        name, _ = safe_display_name(whole_text(item.name), position)
         attachment = Attachment(
             attachment_id=new_id("att"), position=position, display_filename=name,
             declared_mime="", size_bytes=len(item.data), sha256=sha256_bytes(item.data),
@@ -146,7 +148,11 @@ def _read(files: Sequence[Dropped], progress: Progress, run: Callable[[Any], Any
         submission.attachments.append(attachment)
         return attachment
 
+    submission.sender, submission.subject = (
+        text and whole_text(text) for text in (submission.sender, submission.subject))
     submission.attachments = [item.attachment for item in pending]
+    for attachment in submission.attachments:
+        attachment.display_filename = whole_text(attachment.display_filename)
     _renumber(submission, pending)
     for item, reason in unread:
         attach(item, outcome=IntakeOutcome.REJECTED, reason=reason)
