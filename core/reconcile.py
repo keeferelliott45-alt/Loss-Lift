@@ -1387,6 +1387,11 @@ def r26_unreadable_printed_totals(
                 field=field_name,
                 page=page or None,
                 message=(
+                    f"An amount printed in the wording of {where} is not "
+                    f"checked: the document shows {printed!r} and does not say "
+                    f"which column it totals, or states that column twice. "
+                    f"Compare it with the claims by hand."
+                    if field_name == "total" else
                     f"The {_label(field_name)} printed in {where} could not be "
                     f"read, so that column is not checked. The document shows "
                     f"{printed!r} -- two values run together by a column "

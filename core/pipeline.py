@@ -1771,9 +1771,10 @@ def _total_cells(
 #: thousands make it an amount on its own; a bare integer is one only behind a
 #: word naming a money field.
 _WORDED_NUMBER = re.compile(
-    r"(?<![\w.,/-])\(?-?\s*(?P<mark>[$€£])?\s*-?\d[\d.,']*\)?(?![\w/-])"
+    r"(?<![\w.,/-])\(?-?\s*(?P<mark>[$€£])?\s*-?\d[\d.,']*\)?(?:-|\s?CR\b)?(?![\w/-])",
+    re.IGNORECASE,
 )
-_SHOWS_AN_AMOUNT = re.compile(r"[.,]\d{2}\)?$|\d,\d{3}")
+_SHOWS_AN_AMOUNT = re.compile(r"[.,]\d{2}(?:\)|-|\s?CR)?$|\d,\d{3}", re.IGNORECASE)
 #: Words that say a row is a total, and not of what.
 _TOTAL_WORDS = frozenset(
     "total totals subtotal subtotals grand report overall final policy period "
@@ -1808,7 +1809,8 @@ def _worded_amounts(
     for index in range(len(row.cells)):
         cell, field_name = row.cell(index).strip(), mapping.fields.get(index)
         if (not cell or field_name in MONEY_FIELDS
-                or (field_name is None and _WORDED_NUMBER.fullmatch(cell))):
+                or (field_name is None and not re.search(
+                    r"[A-Za-z]", _CREDIT_SUFFIX.sub("", _CURRENCY_MARK.sub("", cell))))):
             continue
         wording.append(cell)
     text = " ".join(wording)

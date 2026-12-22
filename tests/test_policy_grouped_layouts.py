@@ -171,7 +171,12 @@ def _totals(*cells, headers=HEADERS):
     # Counts, years, dates and references are not amounts.
     (("Policy total", "Paid claims 14", "2022 01/01/2022 ref 77-1204", "", "50.00", "60.00"),
      {"paid_total": Decimal("50.00"), "incurred_total": Decimal("60.00")}, {}),
+    # A credit, whichever side its sign is printed on, is still an amount.
+    (("Policy total", "", "180,00-", "", "50.00", "60.00"),
+     {"paid_total": Decimal("50.00"), "incurred_total": Decimal("60.00")}, {"total": "180,00-"}),
     # An unmapped column's own total is that column's business.
+    (("Policy total", "", "", "47.481,75 €", "50.00", "60.00"),
+     {"paid_total": Decimal("50.00"), "incurred_total": Decimal("60.00")}, {}),
     (("Policy total", "", "", "250.00", "50.00", "60.00"),
      {"paid_total": Decimal("50.00"), "incurred_total": Decimal("60.00")}, {}),
 ])
