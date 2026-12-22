@@ -25,10 +25,11 @@ from decimal import Decimal
 import pymupdf
 import pytest
 
-from core.pipeline import _SECTION_COUNT, _document_total, build_mapping, is_section_heading, run_pipeline
+from core.extract_digital import extract_metadata
+from core.pipeline import _SECTION_COUNT, _document_total, _line_of_business, build_mapping, is_section_heading, run_pipeline
 from core.reconcile import reconcile
 from core.review import canonical_status
-from core.schema import ColumnMappingRecord, DocumentStatus, RawRow, RawTable
+from core.schema import ColumnMappingRecord, DocumentStatus, LineOfBusiness, RawRow, RawTable
 
 LINE = 12.0
 #: label, x, right-aligned
@@ -306,3 +307,17 @@ def test_a_bare_indemnity_column_that_is_a_share_of_the_incurred_is_caught(tmp_p
 def test_a_bare_indemnity_column_stays_unmapped_where_nothing_settles_it(headers):
     assert "paid_indemnity" not in {
         name for index, name in build_mapping(headers).fields.items() if headers[index] == "Indemnity"}
+
+
+# --- a line of business sharing its line with another label -------------------
+
+
+@pytest.mark.parametrize("text, line", [
+    ("Account: Quillfeather Ltd LOB: WORKERS COMPENSATION Evaluated: 01-Jun-2023", LineOfBusiness.WC),
+    ("LOB: General Liability Valued: 06/01/2023", LineOfBusiness.GL),
+    ("Line of Business: Commercial Auto Report run date: 06/01/2023", LineOfBusiness.AUTO),
+    ("LOB: Cyber Property Address: 4 Mill Lane", LineOfBusiness.OTHER),
+    ("LOB: Marine Cargo", LineOfBusiness.OTHER),
+])
+def test_a_line_of_business_is_not_cut_short_by_the_next_label(text, line):
+    assert _line_of_business(extract_metadata(text).line_of_business) is line
