@@ -267,6 +267,73 @@ def confirm_region(path: str | Path, evidence: Evidence, expect: str) -> Evidenc
     )
 
 
+def region_fractions(
+    path: str | Path,
+    evidence: Evidence,
+    *,
+    cell_text: str | None = None,
+    band: tuple[float, float] | None = None,
+) -> tuple[tuple[float, ...] | None, tuple[float, ...] | None]:
+    """A confirmed region, and one cell inside it, as fractions of the shown page.
+
+    For a caller that draws the marker itself over a clean page image. Pass
+    evidence that :func:`confirm_region` has already read back; this only puts
+    it in the space the page is displayed in, rotation included.
+
+    The cell is found by reading the words inside the region and looking for
+    ``cell_text`` among them. A row often prints one amount twice, so where
+    the text occurs more than once the column's own extent (``band``, in the
+    extractor's space) has to single one out. If it does not, there is no
+    cell box: the row is marked and the cell is not.
+    """
+    if not evidence.can_highlight or evidence.page is None:
+        return None, None
+    try:
+        with pymupdf.open(str(path)) as document:
+            if not 1 <= evidence.page <= document.page_count:
+                return None, None
+            page = document[evidence.page - 1]
+            region = _to_page_space(page, evidence.bbox)
+
+            def shown(rect: "pymupdf.Rect") -> tuple[float, ...]:
+                placed = rect * page.rotation_matrix
+                width, height = page.rect.width, page.rect.height
+                return tuple(
+                    round(min(max(value, 0.0), 1.0), 5)
+                    for value in (placed.x0 / width, placed.y0 / height,
+                                  placed.x1 / width, placed.y1 / height)
+                )
+
+            # Punctuation counts here: 18,400.00 and 1,840,000 are two amounts.
+            wanted = "".join((cell_text or "").split())
+            if not wanted:
+                return shown(region), None
+            words = page.get_text("words", clip=region)
+            found = []
+            for start in range(len(words)):
+                joined = ""
+                for stop in range(start, len(words)):
+                    if words[stop][5:7] != words[start][5:7]:
+                        break  # another printed line: not one cell
+                    joined += "".join(words[stop][4].split())
+                    if joined == wanted:
+                        rect = pymupdf.Rect(words[start][:4])
+                        for word in words[start + 1:stop + 1]:
+                            rect |= pymupdf.Rect(word[:4])
+                        found.append(rect)
+                        break
+                    if not wanted.startswith(joined):
+                        break
+            if len(found) > 1 and band is not None:
+                _, top, _, bottom = evidence.bbox
+                column = _to_page_space(page, (band[0], top, band[1], bottom))
+                found = [rect for rect in found
+                         if column.contains((rect.tl + rect.br) / 2)]
+            return shown(region), shown(found[0]) if len(found) == 1 else None
+    except Exception:  # pragma: no cover - unreadable or deleted file
+        return None, None
+
+
 def _withdrawn(evidence: Evidence, why: str) -> Evidence:
     return Evidence(
         kind=EvidenceKind.PAGE,

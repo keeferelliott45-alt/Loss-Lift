@@ -1,20 +1,46 @@
 # LossLift
 
-Turns insurance loss run PDFs into clean, reconciled spreadsheets.
+Reads the loss runs a broker sends, checks every claim against the total the carrier printed, and lays the account's loss history out by policy year.
 
-Small commercial brokers and MGAs re-key claims tables out of carrier PDFs by hand — 30–60 minutes per document — or pay an offshore VA to do it. Errors are expensive: a $50k misread on total incurred moves the loss ratio ~2.5 points.
+A loss run is a carrier's list of a customer's past claims. Someone at a broker or an MGA usually re-keys it by hand, and one misread figure moves the loss ratio an underwriter prices from. In the sample below, one wrong digit turns 52.6% into 111.5%.
 
 **The value is not extraction. It is reconciliation.** Anyone can paste a PDF into an LLM; nobody trusts the output. LossLift ties every extracted number back to the totals printed on the document and flags every mismatch.
 
 ## Status
 
-All six milestones built and tested. 453 tests pass.
+Working, and not in use by anyone yet. About 3,600 tests pass.
 
-Not yet validated against real carrier documents — see [Before this ships](#before-this-ships).
+It has been run on six real carrier documents. The claim counts match the count
+on each document, but only after the reader was fixed using those same six
+files, every one still comes back **Needs review**, and nobody has yet scored
+the money on them against a hand-checked key. See
+[What has been measured](#what-has-been-measured) and
+[Before this ships](#before-this-ships).
 
-## Quick start
+## See the account screen
 
-Python 3.11 or newer.
+Python 3.11 or newer. From the repository folder:
+
+```bash
+pip install -r demo/requirements.txt
+python -m ui --sample
+```
+
+It opens in your browser and runs only on your computer. The sample is a
+made-up submission: one broker's email with seven files, built as real PDFs and
+read by the real reader when you open it. One page is a scan; its reading is
+replayed from a saved answer with one figure changed on purpose, so there is
+something to catch.
+
+On Windows, `demo/start.ps1` does the same from any folder.
+
+What it does with your own `.eml` or PDFs, and what it doesn't, is in
+[docs/account-workspace.md](docs/account-workspace.md).
+
+## The document screens
+
+These open one document at a time: mapping unknown columns, every check, and
+the spreadsheet export. Python 3.11 or newer.
 
 ```bash
 git clone https://github.com/keeferelliott45-alt/Loss-Lift.git
@@ -40,7 +66,7 @@ set of realistic ones:
 python -m tests.golden.generate --pdf-dir samples
 ```
 
-That writes eleven synthetic loss runs to `samples/` (git-ignored). Drag any
+That writes a set of synthetic loss runs to `samples/` (git-ignored). Drag any
 of them onto the upload screen. Each one is built to exercise something
 different:
 
@@ -85,9 +111,13 @@ Seven stages, each a separate module, each testable without Streamlit.
 | 2b Vision | `core/extract_vision.py` | Scanned pages only, 300 DPI, confidence capped at 0.85 |
 | 3 Map | `core/profiles.py` | Column labels → canonical fields; saved per carrier |
 | 4 Normalise | `core/normalize.py` | Numbers, dates, status vocabulary |
-| 5 Reconcile | `core/reconcile.py` | The 16 rules |
+| 5 Reconcile | `core/reconcile.py` | The rules, R-01 to R-29 |
 | 6 Review | `app.py` + `core/pipeline.py` | Editable table, checks re-run on every edit |
 | 7 Export | `core/export.py` | Claims, Exceptions, Source Info |
+
+Above the documents sits the account: `core/loss_history.py` merges them by
+policy year and line, `core/workspace.py` turns that into what the screen
+shows, and `ui/` serves it on your own machine.
 
 ### Three decisions worth knowing about
 
@@ -119,9 +149,9 @@ all differ, and costs zero LLM calls.
 
 ## Reconciliation
 
-Sixteen rules (`core/reconcile.py`). R-04 and R-05 are the ones that matter:
-they are the only rules that check the extraction against something the
-*carrier* printed rather than something this app computed.
+Twenty-nine rules (`core/reconcile.py`). The ones that matter most check the
+extraction against something the *carrier* printed rather than something this
+app computed. R-04 and R-05 are the plainest of them:
 
 - **R-04** every money column sums to the printed footer total
 - **R-05** the row count equals the printed claim count
@@ -129,35 +159,47 @@ they are the only rules that check the extraction against something the
 A document with no `ERROR` finding shows a green **Reconciled** badge; anything
 else is amber **Needs review**. Warnings never block an export.
 
-## Accuracy
+What this cannot catch: two misreads that cancel out, a wrong description or
+date, and anything on a carrier's report that prints no total. The account
+screen says when a run printed no total to check against.
+
+## What has been measured
 
 ```bash
 python -m tests.golden.report
 ```
 
 ```
-ALL                          100.00% (238/238) 100.00% (348/348)   64/64
+ALL                          100.00% (590/590) 100.00% (646/646)   121/121
 
 nulls silently read as zero: 0
 money threshold (99.5%): PASS
 ```
 
-Thirteen digital fixtures, including four that reproduce carrier layouts which
+Digital fixtures only, including some that reproduce carrier layouts which
 produced false findings in QA.
 
 **Read this number with care.** It is measured against synthetic fixtures this
-repository generates. They span the formats the spec calls for — US and EU
-separators, parentheses and trailing-minus negatives, scanned pages, repeated
-headers across pages, WC medical columns, ruled and unruled tables, nulls
-versus zeros, and a planted arithmetic error — but they are not real carrier
-documents, and 100% here does not predict 100% on a Travelers PDF. The harness
-exists so that the first ten real loss runs can be added as fixtures and the
-number can be trusted.
+repository generates, and 100% here does not predict 100% on a real carrier's
+PDF.
+
+Two harder looks:
+
+- **Six real carrier documents** (`benchmark/results.csv`). On the first run two
+  of them gave no claims at all and one gave 162 rows where the carrier printed
+  28 claims. After fixes made on those same files, all six give the right
+  number of claims, and all six still need review. Money was never scored.
+- **80 synthetic loss runs written by someone else, with answer keys**, read
+  once with nothing tuned. 14 are scans and were not read. On the other 66 it
+  found 277 of 606 claims: three of the five layouts in full, two not at all,
+  which it reported as needing a mapping. Every amount and date it read on those
+  277 matched the key, apart from the sign on four recoveries. None of the 66 came back clean, so this says nothing yet
+  about how often a clean badge would be wrong.
 
 ## Testing
 
 ```bash
-pytest                              # 453 tests
+pytest                              # about 3,600 tests
 python -m tests.golden.report       # accuracy table
 ```
 
@@ -188,9 +230,8 @@ this app is a processor.
 
 The spec's own section 15 is the binding constraint, and it is not met yet:
 
-1. **Get 10 real loss runs.** Every assumption in the extraction pipeline was
-   validated against documents this repo generated. Real carrier PDFs will
-   break some of them; that is what the golden-file harness is for.
+1. **Get 10 real loss runs, with the money scored.** Six have been read and
+   their claims counted. None has been scored cell by cell.
 2. **Run the discovery calls.** Eight to twelve conversations asking only
    "walk me through how you handle loss runs today". If fewer than four
    describe it as a real recurring pain, the build does not start.
@@ -200,7 +241,7 @@ customers by week 10.
 
 ## Stack
 
-Python 3.11+ · Streamlit · pdfplumber · PyMuPDF · Pydantic v2 · openpyxl ·
+Python 3.11+ · plain JavaScript (account screen) · Streamlit (document screens) · pdfplumber · PyMuPDF · Pydantic v2 · openpyxl ·
 Gemini (column mapping and scanned pages only). Free tiers throughout.
 
 ## Spec
