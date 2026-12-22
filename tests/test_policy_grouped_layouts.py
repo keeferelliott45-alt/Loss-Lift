@@ -277,3 +277,32 @@ def test_recoveries_in_parentheses_are_settled_without_a_paid_total(tmp_path):
     result = _read(tmp_path, terms=(claims,))
     assert result.document.claims[2].recovery_total == Decimal("400.00")
     assert _status(result) is DocumentStatus.CLEAN
+
+
+# --- a bare "Indemnity" column -------------------------------------------------
+
+
+def test_a_bare_indemnity_column_is_what_was_paid_when_the_rest_is_settled(tmp_path):
+    result = _read(tmp_path, paid="Indemnity", expense="ALAE", reserve="O/S Reserve")
+    assert [c.paid_indemnity for c in result.document.claims] == [
+        Decimal(c[4].replace(",", "")) for c in TERM_A + TERM_B]
+    assert _status(result) is DocumentStatus.CLEAN
+
+
+def test_a_bare_indemnity_column_that_is_a_share_of_the_incurred_is_caught(tmp_path):
+    """Indemnity incurred: reserve already inside it. It must not read clean."""
+    claims = tuple((*c[:4], _total([(*c[:8], c[4]), (*c[:8], c[6])]), *c[5:]) for c in TERM_A)
+    result = _read(tmp_path, paid="Indemnity", expense="ALAE", terms=(claims,))
+    assert _status(result) is DocumentStatus.NEEDS_REVIEW
+    assert [f.claim_number for f in result.reconciliation.findings if f.rule_id == "R-01"] == ["QT-40256"]
+
+
+@pytest.mark.parametrize("headers", [
+    ["Claim No", "Indemnity", "Expense", "Total Incurred"],                 # no reserve column
+    ["Claim No", "Indemnity", "Reserve", "Paid", "Total Incurred"],         # paid is printed
+    ["Claim No", "Indemnity", "Indemnity", "Reserve", "Total Incurred"],    # two of them
+    ["Claim No", "Paid Loss", "Indemnity", "Reserve", "Total Incurred"],    # already placed
+])
+def test_a_bare_indemnity_column_stays_unmapped_where_nothing_settles_it(headers):
+    assert "paid_indemnity" not in {
+        name for index, name in build_mapping(headers).fields.items() if headers[index] == "Indemnity"}
