@@ -58,6 +58,7 @@ from core.normalize import (
 )
 from core.profiles import (
     guess_document_field,
+    guess_field,
     CarrierProfile,
     fingerprint,
     load_profile,
@@ -83,6 +84,8 @@ from core.schema import (
     Finding,
     FindingScope,
     MONEY_FIELDS,
+    PAID_COMPONENT_FIELDS,
+    RESERVE_COMPONENT_FIELDS,
     Claim,
     ClaimStatus,
     LineOfBusiness,
@@ -102,6 +105,7 @@ from core.schema import (
     Resolution,
     SourceMethod,
     split_is_settled,
+    sum_present,
 )
 from core.runs import OCR, plan_packet, vision_evidence, vote_plan
 
@@ -1130,6 +1134,46 @@ def has_claim_identifier(
     return claim_identifier(row, mapping, shapes) is not None
 
 
+#: "Policy GL-7740012  EFF 01/01/2023  EXP 01/01/2024": a policy, its term, and
+#: nothing else.
+_POLICY_HEADING = re.compile(
+    r"policy\s*(?:number|no\.?|num|#)?\s*:?\s*(?=\S*\d)[\w/.-]+(?P<rest>\b.*)", re.IGNORECASE
+)
+_TERM_WORDS = re.compile(
+    r"\b(?:policy|eff(?:ective)?|exp(?:iration|iry|ires)?|inception|term|period|dates?|"
+    r"from|to|through|thru|continued)\b", re.IGNORECASE
+)
+_TERM_DATE = re.compile(
+    r"\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}\b|\b\d{1,2}[ -][A-Za-z]{3,9}[ -]\d{2,4}\b"
+)
+#: "No losses reported for this policy period."
+_NO_LOSSES = re.compile(
+    r"[\W_]*(?:there\s+(?:are|were)\s+)?no\s+(?:known\s+)?(?:claims?|loss(?:es)?)\s+"
+    r"(?:(?:were|was|have\s+been|has\s+been)\s+)?(?:reported|recorded|found|on\s+(?:file|record))"
+    r"(?:\s+(?:for|in|during|under|to|this|the|policy|period|term|year|date))*[\W_]*",
+    re.IGNORECASE,
+)
+
+
+def is_section_heading(text: str) -> bool:
+    """Whether a printed line opens a policy's section and says nothing of a claim.
+
+    A run grouped by policy prints each policy's number and term above its
+    claims, and "No losses reported" where there are none. Such a line follows
+    the claim above it at the same pitch a wrapped description does, and was
+    folded into that claim's description. Only a line made of nothing else
+    qualifies: a policy number, dates and the words that introduce a term, or
+    the whole sentence. One other word or figure and it is not this line.
+    """
+    if _NO_LOSSES.fullmatch(text.strip()):
+        return True
+    heading = _POLICY_HEADING.fullmatch(text.strip())
+    if heading is None or not _TERM_DATE.search(heading["rest"]):
+        return False
+    rest = _TERM_WORDS.sub(" ", _TERM_DATE.sub(" ", heading["rest"]))
+    return not re.search(r"\w", rest)
+
+
 def is_structural_row(row: RawRow, mapping: ColumnMapping) -> bool:
     """True for section headings and page furniture, not claims.
 
@@ -1147,6 +1191,8 @@ def is_structural_row(row: RawRow, mapping: ColumnMapping) -> bool:
     Such a row goes on to be judged as a claim like any other; whether it
     becomes one is still the identifier vote's decision.
     """
+    if is_section_heading(row.text()):
+        return True
     index = mapping.index_of("claim_number")
     if index is None:
         return False
@@ -1628,6 +1674,11 @@ def agreed(values: Sequence[str]) -> str | None:
     return next(iter(distinct)) if len(distinct) == 1 else None
 
 
+#: A total that counts its claims number first: "Period Total: 3 claims". Read
+#: only on a row already known to be a total.
+_COUNT_FIRST = r"\btotals?\s*[:=\-]?\s*(\d[\d,]*)\s+(?:claims?|losses)\b"
+
+
 def _covers(row_text: str, claim_count: int | None) -> int:
     """Whether a totals row says it covers the claims that were extracted.
 
@@ -1642,7 +1693,7 @@ def _covers(row_text: str, claim_count: int | None) -> int:
     """
     if claim_count is None:
         return 0
-    printed = _first_match(row_text, _COUNT_PATTERNS)
+    printed = _first_match(row_text, (_COUNT_FIRST, *_COUNT_PATTERNS))
     stated = parse_int(printed) if printed else None
     if stated is None:
         return 0
@@ -1716,6 +1767,86 @@ def _total_cells(
     return cells
 
 
+#: A number set in a total row's wording. Cents, a currency mark or grouped
+#: thousands make it an amount on its own; a bare integer is one only behind a
+#: word naming a money field.
+_WORDED_NUMBER = re.compile(
+    r"(?<![\w.,/-])\(?-?\s*(?P<mark>[$€£])?\s*-?\d[\d.,']*\)?(?:-|\s?CR\b)?(?![\w/-])",
+    re.IGNORECASE,
+)
+_SHOWS_AN_AMOUNT = re.compile(r"[.,]\d{2}(?:\)|-|\s?CR)?$|\d,\d{3}", re.IGNORECASE)
+#: Words that say a row is a total, and not of what.
+_TOTAL_WORDS = frozenset(
+    "total totals subtotal subtotals grand report overall final policy period "
+    "term section year account for".split()
+)
+_COUNT_WORDS = frozenset("claim claims loss losses count cnt records number no".split())
+
+
+def _worded_amounts(
+    row: RawRow, table: RawTable, mapping: ColumnMapping,
+    stated: Sequence[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], str]:
+    """Amounts a total row prints inside its own wording, outside the money columns.
+
+    "POLICY TOTAL  CLAIMS 3  INCURRED 9,100.00" is set as a sentence under the
+    claim-number and description columns. Reading only the money columns took
+    nothing from it and said nothing about it, so a printed total that
+    contradicts the claims above it left the document clean.
+
+    An amount directly behind a word naming a money field is that field's
+    total. Any other amount -- none named, or one naming a field the row
+    already states differently -- comes back as text, to be reported as a
+    printed figure nobody checked. A bare "Total" names no field.
+
+    A cell holding only an amount under a column with no meaning settled is
+    that column's total, not wording, and is left to the column's mapping.
+    """
+    blocks = labelled_rows.total_blocks(table, mapping.headers)
+    if (row.page, row.line_index) in blocks or (row.page, -row.line_index) in blocks:
+        return [], ""  # a stack of labelled lines, read as one
+    wording = []
+    for index in range(len(row.cells)):
+        cell, field_name = row.cell(index).strip(), mapping.fields.get(index)
+        if (not cell or field_name in MONEY_FIELDS
+                or (field_name is None and not re.search(
+                    r"[A-Za-z]", _CREDIT_SUFFIX.sub("", _CURRENCY_MARK.sub("", cell))))):
+            continue
+        wording.append(cell)
+    text = " ".join(wording)
+    known = dict(stated)
+    named: list[tuple[str, str]] = []
+    loose: list[str] = []
+    start = 0
+    for match in _WORDED_NUMBER.finditer(text):
+        words = re.findall(r"[A-Za-z][A-Za-z/.]*", text[start:match.start()])[-3:]
+        start = match.end()
+        amount = match.group().strip()
+        plain = {word.lower().strip(".") for word in words}
+        field_name = guess_field(" ".join(words)).field if plain - _TOTAL_WORDS else None
+        is_amount = bool(match["mark"] or _SHOWS_AN_AMOUNT.search(amount))
+        if field_name not in MONEY_FIELDS or (not is_amount and plain & _COUNT_WORDS):
+            if is_amount:
+                loose.append(amount)
+        elif known.setdefault(field_name, amount) != amount:
+            loose.append(amount)
+        elif field_name not in dict(stated):
+            named.append((field_name, amount))
+    return named, " ".join(loose)
+
+
+def _side(claim: Claim, total: str, components: Sequence[str]) -> Decimal | None:
+    """A claim's paid or reserve figure for the recovery-sign vote.
+
+    A format that prints components and no total still shows, row by row, which
+    way its recoveries run. The vote counts only a row that ties exactly, so a
+    component that went unread costs a vote and never casts a wrong one.
+    """
+    stated = getattr(claim, total)
+    return stated if stated is not None else sum_present(
+        [getattr(claim, name) for name in components])
+
+
 def _document_total(
     tables: Sequence[RawTable],
     mapping: ColumnMapping,
@@ -1738,7 +1869,11 @@ def _document_total(
         for row in table.total_rows:
             totals: dict[str, Decimal | None] = {}
             unreadable: dict[str, str] = {}
-            for field_name, cell in _total_cells(row, table, table_mapping):
+            cells = _total_cells(row, table, table_mapping)
+            worded, loose = _worded_amounts(row, table, table_mapping, cells)
+            if loose:
+                unreadable["total"] = loose
+            for field_name, cell in [*cells, *worded]:
                 if _is_smeared(cell):
                     # Refusing it is right; losing it is not. The other columns
                     # of this row tying says nothing about this one, and R-04
@@ -1798,7 +1933,8 @@ def _document_total(
 #: claims it covers is the only thing that lets that subtotal be checked
 #: against the right rows.
 _SECTION_COUNT = re.compile(
-    r"#?\s*claims?\s*(?:count|cnt)?\s*[:=]?\s*(\d[\d,]*)", re.IGNORECASE
+    # An amount standing where the count would is not one: "2 claims 9,763.50".
+    r"#?\s*claims?\s*(?:count|cnt)?\s*[:=]?\s*(\d[\d,]*)(?![\d,.]*\d)", re.IGNORECASE
 )
 #: The date a subtotal row leads with, naming the term it totals.
 _SECTION_DATE = re.compile(r"\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}")
@@ -1835,7 +1971,11 @@ def collect_printed_sections(
 
             totals: dict[str, Decimal | None] = {}
             unreadable: dict[str, str] = {}
-            for field_name, cell in _total_cells(row, table, table_mapping):
+            cells = _total_cells(row, table, table_mapping)
+            worded, loose = _worded_amounts(row, table, table_mapping, cells)
+            if loose:
+                unreadable["total"] = loose
+            for field_name, cell in [*cells, *worded]:
                 if _is_smeared(cell):
                     # Refusing the cell is right; losing it is not. The column
                     # stops being checked either way, and only the printed text
@@ -1851,7 +1991,8 @@ def collect_printed_sections(
                 continue
 
             text = row.text()
-            count = _SECTION_COUNT.search(text)
+            count = (re.search(_COUNT_FIRST, text, re.IGNORECASE)
+                     or _SECTION_COUNT.search(text))
             start = _SECTION_DATE.search(row.cell(0))
             sections.append(
                 PrintedSection(
@@ -2638,8 +2779,8 @@ def _run_pipeline(
     recovery_sign = infer_recovery_sign(
         (
             claim.claim_number,
-            claim.paid_total,
-            claim.reserve_total,
+            _side(claim, "paid_total", PAID_COMPONENT_FIELDS),
+            _side(claim, "reserve_total", RESERVE_COMPONENT_FIELDS),
             claim.recovery_total,
             claim.incurred_total,
         )
@@ -3107,8 +3248,8 @@ def _run_sheet_pipeline(
     recovery_sign = infer_recovery_sign(
         (
             claim.claim_number,
-            claim.paid_total,
-            claim.reserve_total,
+            _side(claim, "paid_total", PAID_COMPONENT_FIELDS),
+            _side(claim, "reserve_total", RESERVE_COMPONENT_FIELDS),
             claim.recovery_total,
             claim.incurred_total,
         )

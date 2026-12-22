@@ -1894,6 +1894,29 @@ def _labelled_value(text: str, *labels: str) -> str | None:
     return None
 
 
+#: Lines of business whose names run to several words.
+_LINE_NAME = re.compile(
+    r"\b(?:line\s+of\s+business|lob|coverage\s+type)\s*[:\-]\s*"
+    r"((?:commercial\s+)?(?:work(?:er|men)'?s'?\s+comp(?:ensation)?|general\s+liability|"
+    r"auto(?:mobile)?(?:\s+liability)?|property))\b", re.IGNORECASE
+)
+
+
+def _stated_line(page_text: str) -> str | None:
+    """The line of business, whole where another labelled fact shares its line.
+
+    :func:`_before_next_label` cannot see where the next label starts and gives
+    it up to two words, which turned "LOB: WORKERS COMPENSATION Evaluated:"
+    into "WORKERS" -- a line no vocabulary knows, filed as OTHER. A value that
+    opens with a known name ends where the name does.
+    """
+    value = _labelled_value(page_text, "line of business", "lob", "coverage type")
+    named = _LINE_NAME.search(page_text)
+    if value and named and clean_text(named[1]).lower().startswith(value.lower()):
+        return clean_text(named[1])
+    return value
+
+
 def extract_metadata(page_text: str) -> DocumentMetadata:
     """Pull the letterhead facts out of a page's text."""
     from core.profiles import detect_carrier
@@ -1908,7 +1931,7 @@ def extract_metadata(page_text: str) -> DocumentMetadata:
         valuation_date_text=_first_match(page_text, _VALUATION_PATTERNS),
         policy_period_start_text=clean_text(period.group(1)) if period else None,
         policy_period_end_text=clean_text(period.group(2)) if period else None,
-        line_of_business=_labelled_value(page_text, "line of business", "lob", "coverage type"),
+        line_of_business=_stated_line(page_text),
         currency=_labelled_value(page_text, "currency"),
         printed_claim_count=parse_int(count_text) if count_text else None,
     )

@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from core.normalize import normalize_label
 from core.schema import CANONICAL_FIELDS
@@ -247,7 +247,27 @@ def map_headers(headers: Sequence[str]) -> dict[int, FieldGuess]:
             guesses[index] = FieldGuess(None, 0.0, "contested", guess.field)
         else:
             claimed[guess.field] = index
+    _place_bare_indemnity(headers, guesses, claimed)
     return guesses
+
+
+def _place_bare_indemnity(
+    headers: Sequence[str], guesses: dict[int, FieldGuess], claimed: Mapping[str, int]
+) -> None:
+    """Read a bare "Indemnity" as indemnity paid, where the other columns settle it.
+
+    Alone the word says what was paid for, not whether it was paid, reserved
+    or incurred, so :func:`guess_field` leaves it unmapped. Beside a reserve
+    column and an incurred column, with no other column for what was paid, paid
+    is the part of the identity still missing. R-01 then holds the reading to
+    the page's arithmetic: were the column a share of the incurred or of the
+    reserve, a claim with a reserve would not tie.
+    """
+    bare = [index for index, label in enumerate(headers) if normalize_label(label) == "indemnity"]
+    if (len(bare) == 1 and guesses[bare[0]].source == "unmapped"
+            and {"reserve_total", "incurred_total"} <= set(claimed)
+            and not {"paid_total", "paid_indemnity", "reserve_indemnity"} & set(claimed)):
+        guesses[bare[0]] = FieldGuess("paid_indemnity", 0.7, "heuristic")
 
 
 def header_score(cells: Sequence[str]) -> int:
