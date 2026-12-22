@@ -170,13 +170,13 @@ python -m tests.golden.report
 ```
 
 ```
-ALL                          100.00% (238/238) 100.00% (348/348)   64/64
+ALL                          100.00% (590/590) 100.00% (646/646)   121/121
 
 nulls silently read as zero: 0
 money threshold (99.5%): PASS
 ```
 
-Thirteen digital fixtures, including four that reproduce carrier layouts which
+Digital fixtures only, including some that reproduce carrier layouts which
 produced false findings in QA.
 
 **Read this number with care.** It is measured against synthetic fixtures this
