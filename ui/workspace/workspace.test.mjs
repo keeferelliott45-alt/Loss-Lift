@@ -212,6 +212,19 @@ const tests = {
     s.button('Dismiss').click()
     assert.equal(s.one('.alert'), null)
   },
+  'an error is said beside the enlarged page, not behind it'() {
+    const s = open()
+    s.one('.act').click()
+    s.one('.act').click()
+    s.type(s.one('.edit'), '99')
+    s.key(s.active(), 'Enter')
+    s.api.update({ view: copy(VIEW), error: { nonce: s.sent.at(-1).nonce, message: 'Not saved.' } })
+    assert.ok(s.one('.ll').hasAttribute('data-big'))
+    assert.match(s.one('.pane .alert').textContent, /Not saved/)
+    assert.equal(s.one('.work .alert'), null, 'and said once')
+    s.button('Back').click()
+    assert.match(s.one('.work .alert').textContent, /Not saved/, 'it is still there on the account')
+  },
   'a download is saved once, and only if this screen asked for it'() {
     const s = open()
     let saved = 0

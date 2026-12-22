@@ -350,6 +350,7 @@
 .ll[data-big] .no-tape .desk { grid-template-columns: minmax(0, 1fr); }
 .ll[data-big] .caption { font-size: 17px; line-height: 24px; min-height: 48px; margin-bottom: 10px; display: block; }
 .ll[data-big] .caption .btn { margin: -5px 0 0 16px; }
+.ll .proof > .alert { max-width: 640px; margin: 0 0 10px; background: #fff; }
 
 /* --- narrower screens. The width is measured on the element, not the window. */
 .ll[data-tab="claims"] { grid-template-columns: minmax(0, 1fr) 500px; }

@@ -1142,7 +1142,7 @@ export function mount(root, data, send) {
             h('th', { scope: 'row' }, h('button', { type: 'button', class: 'fig', onclick: () => showClaim(claim, 'incurred_total') }, claim.number), h('span', { class: 'under' }, `${lineShort(claim.line)} ${claim.year || ''}`)),
             h('td', null, claim.description || absent()),
             h('td', null, statusName(claim.status)), amount(claim, 'paid_total'), amount(claim, 'reserve_total'), amount(claim, 'incurred_total')),
-          moved && h('tr', { key: 'more', class: 'past' }, h('td', { colspan: '6', class: 'r' }, movedBy(moved.delta ?? (cents(moved.to) - cents(moved.from)) / 100), h('b', null, money(moved.from)), ` at ${date(moved.since) || 'the earlier run'}`)))))) 
+          moved && h('tr', { key: 'more', class: 'past' }, h('td', { colspan: '6', class: 'r' }, movedBy(moved.delta ?? (cents(moved.to) - cents(moved.from)) / 100), h('b', null, money(moved.from)), ` at ${date(moved.since) || 'the earlier run'}`))))))
   }
 
   /* -------------------------------------------------------- the open questions */
@@ -1670,6 +1670,7 @@ export function mount(root, data, send) {
       h('div', { class: 'desk' },
         h('div', { key: 'sheet', class: 'proof' },
           caption(proof),
+          ui.big && problem(),
           !ui.big && proof && proof.image && strip(proof),
           !fold && h('div', { key: 'scroll', class: 'sheet-scroll', onscroll: follow }, stack(proof, owner))),
         taped && tape()))
@@ -1698,16 +1699,20 @@ export function mount(root, data, send) {
 
   /* ------------------------------------------------------------------- paint */
 
+  /** What went wrong, said where the person is looking: over the account, or beside the enlarged page that covers it. */
+  function problem() {
+    return ui.error && h('p', { key: 'error', class: 'alert', role: 'alert' }, h('span', null, ui.error), h('button', { type: 'button', class: 'link', onclick: () => { ui.error = null; render() } }, 'Dismiss'))
+  }
+
   function render() {
     const body = { history, claims, documents, request }[ui.tab]()
-    const alert = ui.error && h('p', { key: 'error', class: 'alert', role: 'alert' }, h('span', null, ui.error), h('button', { type: 'button', class: 'link', onclick: () => { ui.error = null; render() } }, 'Dismiss'))
     host.setAttribute('data-size', ui.size)
     host.setAttribute('data-tab', ui.tab)
     host.toggleAttribute('data-tight', ui.tight)
     host.toggleAttribute('data-big', ui.big)
     patchKids(host, [
       h('main', { key: 'work', class: 'work', inert: ui.big ? true : undefined },
-        header(), alert,
+        header(), !ui.big && problem(),
         ui.notice && h('p', { key: 'notice', class: 'notice', role: 'status' }, ui.notice),
         h('div', { key: 'body-' + ui.tab, class: 'scroll', id: 'll-panel', role: 'tabpanel', 'aria-labelledby': `ll-tab-${ui.tab}` }, body)),
       pane(),
