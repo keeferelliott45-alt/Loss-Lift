@@ -26,8 +26,9 @@ import pymupdf
 import pytest
 
 from core.pipeline import _SECTION_COUNT, _document_total, build_mapping, is_section_heading, run_pipeline
+from core.reconcile import reconcile
 from core.review import canonical_status
-from core.schema import DocumentStatus, RawRow, RawTable
+from core.schema import ColumnMappingRecord, DocumentStatus, RawRow, RawTable
 
 LINE = 12.0
 #: label, x, right-aligned
@@ -236,3 +237,43 @@ def test_a_wrapped_description_still_joins_its_claim(tmp_path):
 ])
 def test_what_counts_as_a_section_heading(text, heading):
     assert is_section_heading(text) is heading
+
+
+# --- paid loss and paid expense, and no paid total ----------------------------
+
+
+def test_two_paid_columns_that_tie_are_not_an_arithmetic_error(tmp_path):
+    result = _read(tmp_path)
+    first = result.document.claims[0]
+    assert (first.paid_indemnity, first.paid_expense, first.paid_medical, first.paid_total) == (
+        Decimal("4150.00"), Decimal("350.25"), None, None)
+    assert not _rules(result) & {"R-01", "R-17"}
+    assert _status(result) is DocumentStatus.CLEAN
+
+
+def test_two_paid_columns_that_do_not_tie_still_are(tmp_path):
+    broken = (*TERM_A[:2], (*TERM_A[2][:8], "501.00"))
+    result = _read(tmp_path, terms=(broken,))
+    assert [f.claim_number for f in result.reconciliation.findings if f.rule_id == "R-01"] == ["QT-40391"]
+
+
+def test_an_unread_component_column_keeps_the_finding(tmp_path):
+    """Nothing was read from it, so nothing says the claim has nothing there."""
+    document = _read(tmp_path).document
+    document.column_mapping.append(ColumnMappingRecord(source_index=9, source_header_raw="Med Pay Paid"))
+    assert any(f.rule_id == "R-01" for f in reconcile(document).findings)
+
+
+def test_an_unreadable_component_cell_keeps_the_finding(tmp_path):
+    claims = (("QT-40117", "03/14/2022", "Closed", "Ladder slid from roof rack",
+               "500.00", "n/a", "0.00", "0.00", "500.00"), *TERM_A[1:])
+    result = _read(tmp_path, terms=(claims,))
+    assert result.document.claims[0].paid_expense is None
+    assert [f.claim_number for f in result.reconciliation.findings if f.rule_id == "R-01"] == ["QT-40117"]
+
+
+def test_recoveries_in_parentheses_are_settled_without_a_paid_total(tmp_path):
+    claims = (*TERM_A[:2], (*TERM_A[2][:7], "(400.00)", "500.00"))
+    result = _read(tmp_path, terms=(claims,))
+    assert result.document.claims[2].recovery_total == Decimal("400.00")
+    assert _status(result) is DocumentStatus.CLEAN

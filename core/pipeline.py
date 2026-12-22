@@ -84,6 +84,8 @@ from core.schema import (
     Finding,
     FindingScope,
     MONEY_FIELDS,
+    PAID_COMPONENT_FIELDS,
+    RESERVE_COMPONENT_FIELDS,
     Claim,
     ClaimStatus,
     LineOfBusiness,
@@ -103,6 +105,7 @@ from core.schema import (
     Resolution,
     SourceMethod,
     split_is_settled,
+    sum_present,
 )
 from core.runs import OCR, plan_packet, vision_evidence, vote_plan
 
@@ -1830,6 +1833,18 @@ def _worded_amounts(
     return named, " ".join(loose)
 
 
+def _side(claim: Claim, total: str, components: Sequence[str]) -> Decimal | None:
+    """A claim's paid or reserve figure for the recovery-sign vote.
+
+    A format that prints components and no total still shows, row by row, which
+    way its recoveries run. The vote counts only a row that ties exactly, so a
+    component that went unread costs a vote and never casts a wrong one.
+    """
+    stated = getattr(claim, total)
+    return stated if stated is not None else sum_present(
+        [getattr(claim, name) for name in components])
+
+
 def _document_total(
     tables: Sequence[RawTable],
     mapping: ColumnMapping,
@@ -2762,8 +2777,8 @@ def _run_pipeline(
     recovery_sign = infer_recovery_sign(
         (
             claim.claim_number,
-            claim.paid_total,
-            claim.reserve_total,
+            _side(claim, "paid_total", PAID_COMPONENT_FIELDS),
+            _side(claim, "reserve_total", RESERVE_COMPONENT_FIELDS),
             claim.recovery_total,
             claim.incurred_total,
         )
@@ -3231,8 +3246,8 @@ def _run_sheet_pipeline(
     recovery_sign = infer_recovery_sign(
         (
             claim.claim_number,
-            claim.paid_total,
-            claim.reserve_total,
+            _side(claim, "paid_total", PAID_COMPONENT_FIELDS),
+            _side(claim, "reserve_total", RESERVE_COMPONENT_FIELDS),
             claim.recovery_total,
             claim.incurred_total,
         )

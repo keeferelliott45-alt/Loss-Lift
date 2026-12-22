@@ -11,6 +11,7 @@ can re-run it on every cell edit.
 
 from __future__ import annotations
 
+import re
 import statistics
 from dataclasses import dataclass
 from decimal import Decimal
@@ -24,6 +25,7 @@ from core.schema import (
     PAID_COMPONENT_FIELDS,
     RESERVE_COMPONENT_FIELDS,
     REVIEW_REASONS,
+    Claim,
     ClaimStatus,
     DocumentStatus,
     Finding,
@@ -109,6 +111,45 @@ def _whole_group(*components: Decimal | None) -> Decimal | None:
     return sum(components, Decimal("0"))
 
 
+#: A column label naming a part of what was paid or reserved.
+_COMPONENT_LABEL = re.compile(
+    r"\b(?:paid|pd|payments?|reserves?|rsv|outstanding|indemnity|ind|bi|loss|medical|med|"
+    r"expenses?|exp|alae|lae|legal|defen[sc]e)\b", re.IGNORECASE
+)
+
+
+def _component_column_unsettled(doc: LossRunDocument) -> bool:
+    """Whether a column that may hold a paid or reserve component went unread."""
+    return any(
+        record.canonical_field is None
+        and (record.mapping_issue or record.contested_field in MONEY_FIELDS
+             or _COMPONENT_LABEL.search(record.source_header_raw))
+        for record in doc.column_mapping
+    )
+
+
+_PAID_SIDE = ("paid_total", *PAID_COMPONENT_FIELDS)
+_RESERVE_SIDE = ("reserve_total", *RESERVE_COMPONENT_FIELDS)
+
+
+def _printed_sides(claim: Claim) -> Decimal | None:
+    """Paid plus reserve, from every column of either this format prints.
+
+    A side's own total stands for it, else the sum of its components. None
+    where nothing is printed, and where a column is printed and its cell gave
+    no value: a null is not a zero.
+    """
+    if any(getattr(claim, name) is None
+           and (name in claim.raw_cells or name in claim.field_issues)
+           for name in _PAID_SIDE + _RESERVE_SIDE):
+        return None
+    return sum_present([
+        getattr(claim, total) if getattr(claim, total) is not None
+        else sum_present([getattr(claim, name) for name in components])
+        for total, *components in (_PAID_SIDE, _RESERVE_SIDE)
+    ])
+
+
 @rule("R-01")
 def r01_incurred_identity(
     doc: LossRunDocument, config: ReconcileConfig
@@ -136,8 +177,17 @@ def r01_incurred_identity(
     rule on the documents it exists for. That is a stated convention, not an
     inference about a blank cell, and it is why the two sides are not
     symmetrical with the derivation above.
+
+    A liability run prints Paid Loss and Paid Expense and has no medical column
+    to print. There the zero above is not a convention but a false statement:
+    the page says 4,150.00 + 350.25 = 4,500.25 and the rule reported "null +
+    0.00 = 0.00". So before reporting, the identity is tried with every
+    component the format does print. It can only confirm: the printed figures
+    must reach the printed incurred exactly, a column that went unread keeps
+    the finding, and a sum that does not tie is still reported as before.
     """
     findings: list[Finding] = []
+    components_settled = not _component_column_unsettled(doc)
     for claim in doc.claims:
         if claim.incurred_total is None:
             continue
@@ -156,6 +206,11 @@ def r01_incurred_identity(
         expected = _money(paid) + _money(reserve) - _money(claim.recovery_total)
         delta = claim.incurred_total - expected
         if config.within_tolerance(delta):
+            continue
+        printed = _printed_sides(claim) if components_settled else None
+        if printed is not None and config.within_tolerance(
+            claim.incurred_total - printed + _money(claim.recovery_total)
+        ):
             continue
         findings.append(
             Finding(
@@ -743,7 +798,10 @@ def r17_no_money_either_side(
     for claim in doc.claims:
         if claim.paid_total is None and claim.reserve_total is None:
             continue  # no figures at all is R-07's business, not this rule
-        if _money(claim.paid_total) != 0 or _money(claim.reserve_total) != 0:
+        if any(
+            _money(getattr(claim, name)) != 0
+            for name in _PAID_SIDE + _RESERVE_SIDE
+        ):
             continue
         if claim.claim_status is ClaimStatus.REPORT_ONLY:
             continue  # a report-only claim is meant to carry no money
