@@ -36,7 +36,9 @@ from core.loss_history import (
     Cell,
     HistoryClaim,
     HistoryRequest,
+    LineTotal,
     LossHistory,
+    TermRow,
     Totals,
     build_loss_history,
     day,
@@ -44,12 +46,15 @@ from core.loss_history import (
     listed,
     money,
     request_message,
+    stated_basis,
     year_spans,
 )
 from core.normalize import parse_money
 from core.review import blocks_trust, canonical_run_status, canonical_status
 from core.schema import (
+    AlaeTreatment,
     Claim,
+    DeductibleBasis,
     DocumentStatus,
     Finding,
     FindingCategory,
@@ -71,13 +76,15 @@ BLOCKING, ASK, WATCH = "blocking", "ask", "watch"
 _LEVELS = (BLOCKING, ASK, WATCH)
 #: Within a level: the figures first, then what was not read, then the rest.
 _KINDS = ("mismatch", "finding", "attachment", "identity",
-          "missing", "stale", "dropped", "development")
+          "missing", "stale", "dropped", "development", "basis")
 
 #: Which finding names a run's item when it raised several: the check against
 #: the carrier's own total first, then pages and rows not accounted for.
 _RULE_ORDER = ("R-04", "R-25", "R-05", "R-01", "R-02", "R-03", "R-22", "R-20", "R-28",
                "R-23", "R-29", "R-19", "R-06", "R-21", "R-26", "R-27", "R-11", "R-12",
                "R-07", "R-15")
+#: Checks of one claim's own figures against each other.
+_CLAIM_ARITHMETIC = ("R-01", "R-02", "R-03")
 _TOTAL_ORDER = ("incurred_total", "paid_total", "reserve_total", "recovery_total")
 
 _FINDING_TITLES = {
@@ -244,6 +251,16 @@ def _method(document: LossRunDocument) -> str:
     return document.extraction_method.value
 
 
+NOT_STATED = "not stated"
+
+
+def _basis(claims: Sequence[Claim]) -> dict[str, str]:
+    alae, deductible = stated_basis(claims)
+    return {"alae": NOT_STATED if alae is AlaeTreatment.UNKNOWN else alae.value,
+            "deductible": NOT_STATED if deductible is DeductibleBasis.UNKNOWN
+            else deductible.value}
+
+
 def _document(attachment: Attachment, result: Any | None, request: HistoryRequest) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "id": attachment.document_id or attachment.attachment_id,
@@ -256,7 +273,7 @@ def _document(attachment: Attachment, result: Any | None, request: HistoryReques
         "set_aside": attachment.set_aside,
         "status": "not_read", "carrier": None, "line": None, "policy": None, "terms": [],
         "valued_at": None, "age_days": None, "current": None, "method": None, "pages": None,
-        "runs": 0, "claims": 0, "tie": None, "blocking": 0,
+        "runs": 0, "claims": 0, "tie": None, "basis": None, "blocking": 0,
     }
     if result is None:
         return entry
@@ -282,6 +299,7 @@ def _document(attachment: Attachment, result: Any | None, request: HistoryReques
         "current": None if age is None else 0 <= age <= request.max_age_days,
         "method": _method(document), "pages": document.page_count,
         "runs": len(runs), "claims": len(document.claims), "tie": _tie(result),
+        "basis": _basis(document.claims),
         "blocking": sum(1 for f in result.reconciliation.findings if blocks_trust(f)),
     })
     return entry
@@ -294,17 +312,33 @@ def _document(attachment: Attachment, result: Any | None, request: HistoryReques
 
 def _figures(totals: Totals | None) -> dict[str, Any]:
     if totals is None:
-        return dict.fromkeys(("claims", "open", "paid", "reserve", "recovery", "incurred"))
+        return dict.fromkeys(("claims", "open", "paid", "reserve", "recovery", "incurred",
+                              "recovery_note"))
     return {"claims": totals.claims, "open": totals.open, "paid": _amount(totals.paid),
             "reserve": _amount(totals.reserve), "recovery": _amount(totals.recovery),
-            "incurred": _amount(totals.incurred)}
+            "incurred": _amount(totals.incurred), "recovery_note": totals.why.get("recovery")}
 
 
 def _ratio(value: Decimal | None) -> str | None:
     return None if value is None else f"{value:.1f}"
 
 
-def _cell(cell: Cell) -> dict[str, Any]:
+def _term_facts(terms: Sequence[TermRow], claims: Sequence[HistoryClaim],
+                suspects: set[tuple[str, str]]) -> dict[str, Any]:
+    """What a cell, or one term of it, says beyond its sums."""
+    gone = [c.claim.incurred_total for c in claims if c.dropped]
+    return {
+        "in_force": any(t.in_force for t in terms),
+        "months": terms[0].months if len(terms) == 1 else None,
+        "suspect": any((c.source.document_id, c.claim.row_id) in suspects for c in claims),
+        "dropped_count": len(gone),
+        "dropped_incurred": (_amount(sum(gone, Decimal("0"))) if gone and None not in gone
+                             else None),
+        "corrected": sum(1 for c in claims if c.changed),
+    }
+
+
+def _cell(cell: Cell, suspects: set[tuple[str, str]]) -> dict[str, Any]:
     terms = cell.terms
     one = terms[0] if len(terms) == 1 else None
     dated = [t for t in terms if t.valued_at is not None]
@@ -321,6 +355,7 @@ def _cell(cell: Cell) -> dict[str, Any]:
         "age_days": oldest.age_days if oldest else None,
         **_figures(cell.totals),
         "premium": _amount(cell.premium), "loss_ratio": _ratio(cell.loss_ratio),
+        **_term_facts(terms, cell.claims, suspects),
         "note": _join(cell.notes),
         "document_ids": list(dict.fromkeys(
             [s.document_id for t in terms for s in reversed(t.sources)]
@@ -330,15 +365,59 @@ def _cell(cell: Cell) -> dict[str, Any]:
         "terms": [{"term_key": t.key, "state": t.state, "carrier": t.carrier, "policy": t.policy,
                    "start": _iso(t.start), "end": _iso(t.end), "valued_at": _iso(t.valued_at),
                    "age_days": t.age_days, **_figures(t.totals), "premium": _amount(t.premium),
-                   "loss_ratio": _ratio(t.loss_ratio), "note": _join(t.notes)}
+                   "loss_ratio": _ratio(t.loss_ratio), **_term_facts([t], t.claims, suspects),
+                   "note": _join(t.notes)}
                   for t in terms],
     }
 
 
-def _years(history: LossHistory) -> list[dict[str, Any]]:
+def _suspects(attention: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """The rows an open mismatch points at. One that names no claim adds none."""
+    found = set()
+    for item in attention:
+        if item["kind"] != "mismatch":
+            continue
+        rows = [item["claim_row_id"]]
+        if item["rule"] in _CLAIM_ARITHMETIC:  # the item leads with one; each is its own
+            rows += [f["claim_row_id"] for f in item["findings"]
+                     if f["blocks"] and f["rule"] in _CLAIM_ARITHMETIC]
+        found |= {(item["document_id"], row) for row in rows if row}
+    return found
+
+
+def _line_total(total: LineTotal | None, withheld: str | None) -> dict[str, Any]:
+    """The totals row under a line. Withheld whole where the account's total is."""
+    money = total if total and not withheld else None
+    return {
+        "claims": total.totals.claims if total else 0, "open": total.totals.open if total else 0,
+        "incurred": _amount(money.totals.incurred) if money else None,
+        "premium_expired": _amount(money.premium) if money else None,
+        "incurred_expired": _amount(money.incurred) if money else None,
+        "loss_ratio_expired": _ratio(money.loss_ratio) if money else None,
+        "note": withheld or (total.note if total else None) or None,
+    }
+
+
+def _large_claims(history: LossHistory) -> list[dict[str, Any]]:
+    """Claims at or over the large-loss line, biggest first, and how each has moved."""
+    large = [c for c in history.claims if c.claim.incurred_total is not None
+             and c.claim.incurred_total >= history.request.large_loss]
+    found = []
+    for item in sorted(large, key=lambda c: c.claim.incurred_total, reverse=True):
+        first = item.history.appearances[0]
+        found.append({
+            "document_id": item.source.document_id, "row_id": item.claim.row_id,
+            "movement": {"from": _amount(first.claim.incurred_total),
+                         "to": _amount(item.claim.incurred_total),
+                         "delta": _amount(item.development),
+                         "since": _iso(first.valuation_date)} if item.development else None})
+    return found
+
+
+def _years(history: LossHistory, suspects: set[tuple[str, str]]) -> list[dict[str, Any]]:
     return [{
         "key": year.key, "label": year.label, "start": _iso(year.start), "end": _iso(year.end),
-        "cells": {line: _cell(cell) for line, cell in year.cells.items()},
+        "cells": {line: _cell(cell, suspects) for line, cell in year.cells.items()},
         **_figures(year.totals),
         "largest": _amount(year.totals.largest) if year.totals else None,
         "premium": _amount(year.premium), "loss_ratio": _ratio(year.loss_ratio),
@@ -394,7 +473,7 @@ def _claim(item: HistoryClaim) -> dict[str, Any]:
         "trusted": item.history.trusted, "note": _claim_note(item), "dropped": item.dropped,
         "edits": {name: {"from": _plain(claim.original_values.get(name)),
                          "to": _plain(getattr(claim, name, None))}
-                  for name in claim.edited_fields},
+                  for name in item.changed},
     }
 
 
@@ -645,7 +724,27 @@ def _identity_items(history: LossHistory, account: AccountRollup,
     return items
 
 
-def _request_item(request: BrokerRequest, history: LossHistory, sent: date | None) -> dict[str, Any]:
+def _still_open(request: BrokerRequest, history: LossHistory) -> str:
+    """Open claims on an old run, by year: those are the figures that have moved since."""
+    parts = []
+    for term in sorted(history.terms, key=lambda t: t.start, reverse=True):
+        if (term.source is request.source and term.line == request.line
+                and term.policy_year in request.years and term.totals.open):
+            count = term.totals.open
+            parts.append(f"{term.policy_year} has {count} claim{'' if count == 1 else 's'} "
+                         f"still open")
+    return listed(parts) + "." if parts else ""
+
+
+def _basis_item(request: BrokerRequest, findings: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Worth asking, and no reason to hold the account: R-18 does not block trust either."""
+    return _item("basis", "basis", WATCH,
+                 "Not every loss run says how expense and the deductible are treated",
+                 _sentence(request.text), request_id=request.id, findings=list(findings))
+
+
+def _request_item(request: BrokerRequest, history: LossHistory, sent: date | None,
+                  findings: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
     line = LINE_SHORT.get(request.line or "", "")
     years = year_spans(request.years)
     asked = history.request
@@ -669,8 +768,12 @@ def _request_item(request: BrokerRequest, history: LossHistory, sent: date | Non
                  f"before {until}")
         detail = (f"Valued {day(source.valuation_date)}. The limit is {asked.max_age_days} days, "
                   f"so ask for one valued on or after {day(asked.oldest_valuation)}.")
+        still = _still_open(request, history)
+        detail = f"{still} {detail}" if still else detail
     elif request.kind == "stale":
         title, detail = f"{line} {years} has no valuation date", "The run does not print one."
+    elif request.kind == "basis":
+        return _basis_item(request, findings)
     else:  # dropped
         first = claims[0]
         later = (f"the run valued {day(source.valuation_date)}" if source.valuation_date
@@ -721,29 +824,36 @@ def _watch_items(history: LossHistory) -> list[dict[str, Any]]:
     return items
 
 
-def _observations(results: Sequence[Any]) -> list[dict[str, Any]]:
-    """What the checks noticed on clean runs, in one item: none of it affects a figure."""
-    noted = [_finding(r.document, f) for r in results if not r.needs_mapping
-             and canonical_status(r.reconciliation) is DocumentStatus.CLEAN
-             for f in r.reconciliation.findings]
+def _noted(results: Sequence[Any]) -> list[dict[str, Any]]:
+    """What the checks noticed on clean runs."""
+    return [_finding(r.document, f) for r in results if not r.needs_mapping
+            and canonical_status(r.reconciliation) is DocumentStatus.CLEAN
+            for f in r.reconciliation.findings]
+
+
+def _observations(noted: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What nothing else asks about, in one item: none of it affects a figure."""
     if not noted:
         return []
     documents = list(dict.fromkeys(f["document_id"] for f in noted))
     # Most runs leave the same things unsaid, so the notes are counted by what
     # they say and not by how many runs they were raised on.
-    said = list(dict.fromkeys(f["message"] for f in noted))
+    said = list(dict.fromkeys(
+        (f"Claim {f['claim_number']}: " if len(noted) == 1 and f["claim_number"] else "")
+        + f["message"] for f in noted))
     return [_item(
         "notes", "finding", WATCH,
         f"{len(said)} note{'' if len(said) == 1 else 's'} on runs that tie",
         " ".join(said) if len(said) <= 2 else
         "Worth a look before pricing. None of them changes a figure or a total.",
-        document_id=documents[0] if len(documents) == 1 else None, findings=noted)]
+        document_id=documents[0] if len(documents) == 1 else None, findings=list(noted))]
 
 
 def _attention(submission: Submission, results: Mapping[str, Any], history: LossHistory | None,
                account: AccountRollup | None, others: Sequence[AccountRollup],
                sent: date | None) -> list[dict[str, Any]]:
     names = _run_names([a for a in (account, *others) if a is not None])
+    noted = _noted(list(results.values()))
     items = _intake_items(submission, results)
     for result in results.values():
         items += _result_items(result, names)
@@ -770,9 +880,11 @@ def _attention(submission: Submission, results: Mapping[str, Any], history: Loss
             if holder is not None:
                 holder["request_id"] = request.id
             else:
-                items.append(_request_item(request, history, sent))
+                basis = [f for f in noted if request.kind == "basis" and f["rule"] == "R-18"]
+                noted = [f for f in noted if f not in basis]
+                items.append(_request_item(request, history, sent, basis))
         items += _watch_items(history)
-    items += _observations(list(results.values()))
+    items += _observations(noted)
     return order_attention(items)
 
 
@@ -812,7 +924,8 @@ def _status(summary: Any, documents: Sequence[Mapping[str, Any]],
             attention: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
     """The submission's status, held back further by open questions, never forward."""
     blocking = sum(1 for item in attention if item["level"] == BLOCKING)
-    asks = sum(1 for item in attention if item["level"] == ASK)
+    asks = any(item["level"] == ASK for item in attention)
+    questions = sum(1 for item in attention if item["level"] == ASK or item["request_id"])
     if summary.status == "incomplete":
         open_ = sum(1 for item in attention
                     if item["kind"] == "attachment" and item["level"] == BLOCKING)
@@ -823,8 +936,8 @@ def _status(summary: Any, documents: Sequence[Mapping[str, Any]],
         return "needs_review", (f"Needs review: {blocking} thing"
                                 f"{'' if blocking == 1 else 's'} to settle before use")
     if asks:
-        return "needs_review", (f"Every run is reconciled; {asks} question"
-                                f"{'' if asks == 1 else 's'} for the broker")
+        return "needs_review", (f"Every run is reconciled; {questions} question"
+                                f"{'' if questions == 1 else 's'} for the broker")
     if summary.status != "ready":
         return "needs_review", "Needs review"
     return "ready", status_label(summary)
@@ -832,12 +945,14 @@ def _status(summary: Any, documents: Sequence[Mapping[str, Any]],
 
 def build_view(submission: Submission | None, results: Mapping[str, Any], *,
                request: HistoryRequest, premiums: Mapping[str, Decimal | None] | None = None,
+               account_label: str | None = None, sample_note: str | None = None,
                ) -> dict[str, Any]:
     """The account as the screen draws it. See ``docs/account-workspace.md``.
 
     ``results`` maps document ids to ``ExtractionResult``. With no submission
-    every result is taken as a file opened on its own. Reads its arguments and
-    changes none of them.
+    every result is taken as a file opened on its own. ``account_label`` and
+    ``sample_note`` say what the account is when it is not a real one. Reads
+    its arguments and changes none of them.
     """
     source = "email" if submission is not None else "files"
     if submission is None:
@@ -888,7 +1003,12 @@ def build_view(submission: Submission | None, results: Mapping[str, Any], *,
                      else f"The run names another insured, {other.name}.")
             claims.append({**claim, "year": None,
                            "note": _join([whose, "Not counted.", claim["note"]])})
+    account_total = _line_total(history.account_total if history else None, note if withheld else None)
+    ratio_note = account_total["note"]
+    if account_total["loss_ratio_expired"] is not None:
+        ratio_note = _join(["Expired terms only.", ratio_note])
     return {
+        "account_label": account_label, "sample_note": sample_note,
         "account": {
             "name": account.name if account and account.name != UNNAMED_ACCOUNT else None,
             "established": summary.named_insured is not None,
@@ -904,15 +1024,18 @@ def build_view(submission: Submission | None, results: Mapping[str, Any], *,
         "metrics": {
             **figures, "claims": totals.claims if totals else 0,
             "open": totals.open if totals else 0, "incurred_note": note,
-            "premium": _amount(history.premium) if history else None,
-            "loss_ratio": None if withheld or not history else _ratio(history.loss_ratio),
-            "loss_ratio_note": (note if withheld else history.loss_ratio_note) if history else None,
+            "premium": account_total["premium_expired"],
+            "loss_ratio": account_total["loss_ratio_expired"], "loss_ratio_note": ratio_note,
             "years_complete": history.years_complete if history else 0,
             "years_required": history.years_required if history else request.lookback_years,
         },
         "lines": list(history.lines) if history else [],
         "documents": documents,
-        "years": _years(history) if history else [],
+        "years": _years(history, _suspects(attention)) if history else [],
+        "line_totals": {line: _line_total(total, note if withheld else None)
+                        for line, total in (history.line_totals if history else {}).items()},
+        "account_total": account_total,
+        "large_claims": _large_claims(history) if history else [],
         "attention": attention,
         "claims": claims,
         "requests": [{"id": r.id, "kind": r.kind, "carrier": r.carrier, "line": r.line,

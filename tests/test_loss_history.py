@@ -13,7 +13,9 @@ from core.loss_history import (
     HistoryRequest, build_loss_history, loss_ratio, request_message, term_key,
     year_spans,
 )
-from core.schema import ClaimStatus, LineOfBusiness, LogicalRun, RunConfidence
+from core.schema import (
+    AlaeTreatment, ClaimStatus, DeductibleBasis, LineOfBusiness, LogicalRun, RunConfidence,
+)
 from tests.workspace_fixtures import (
     AS_OF, INSURED, claim, document, result, scenario_documents, scenario_premiums, year,
 )
@@ -55,7 +57,7 @@ def test_the_scenario_reads_as_an_underwriter_would():
     assert [c.history.claim_number for c in found.dropped] == ["FC-25-0152"]
     assert found.developed[0].history.claim_number == "FC-25-0131"
     assert found.developed[0].development == Decimal("83500.00")
-    assert [r.kind for r in found.requests] == ["missing", "stale", "dropped"]
+    assert [r.kind for r in found.requests] == ["missing", "stale", "dropped", "basis"]
     assert (found.years_complete, found.years_required) == (0, 5)
     assert history(*scenario_documents(corrected=True)).years_complete == 2
 
@@ -101,7 +103,7 @@ def test_the_latest_valuation_of_a_term_decides():
     found = history(old, new, lookback_years=1)
     assert len(found.terms) == 1 and found.terms[0].state == CURRENT
     assert found.terms[0].source.source_filename == "new.pdf"
-    assert found.totals.claims == 1 and not found.requests
+    assert found.totals.claims == 1 and [r.kind for r in found.requests] == ["basis"]
 
 
 def test_an_undated_run_never_outranks_a_dated_one():
@@ -120,7 +122,7 @@ def test_a_run_that_is_not_clean_is_review_even_when_it_is_also_stale():
     term = found.terms[0]
     assert term.state == REVIEW and term.stale
     assert "The loss ratio uses figures still under review." in term.notes
-    assert [r.kind for r in found.requests] == ["stale"]
+    assert [r.kind for r in found.requests] == ["stale", "basis"]
 
 
 # --- what is missing -------------------------------------------------------
@@ -230,7 +232,7 @@ def test_two_policies_in_one_year_are_two_terms_each_with_its_own_premium():
     # Typed when there was one policy: not credited to either now.
     typed = history(one, two, lookback_years=1,
                     premiums={term_key("GL", *year(2026)): Decimal(5000)})
-    assert typed.premium is None and typed.unused_premiums == (term_key("GL", *year(2026)),)
+    assert typed.account_total.premium is None and typed.unused_premiums == (term_key("GL", *year(2026)),)
 
 
 def test_runs_that_cannot_be_told_apart_never_share_a_key():
@@ -297,6 +299,16 @@ def test_mixed_currencies_are_not_added():
     assert history(doc, lookback_years=1).totals.incurred is None
 
 
+def test_losses_in_two_currencies_have_no_ratio_between_them():
+    doc = document("a.pdf", [claim("A", date(2024, 2, 1), "10", row=1),
+                             claim("B", date(2025, 3, 1), "20", row=2, currency="CAD")],
+                   terms=[year(2024), year(2025)], valued=FRESH)
+    total = history(doc, premiums={term_key("GL", *year(y)): Decimal(100) for y in (2024, 2025)}
+                    ).account_total
+    assert (total.premium, total.incurred, total.loss_ratio) == (None, None, None)
+    assert total.note.startswith("No loss ratio: the terms are in more than one currency.")
+
+
 def test_uncertain_identity_is_not_totalled():
     named = document("a.pdf", one_a_year("A", [2026]), terms=[year(2026)], valued=FRESH)
     unsaid = document("b.pdf", one_a_year("A", [2026]), terms=[year(2026)],
@@ -314,18 +326,49 @@ def test_loss_ratio_needs_both_halves(incurred, premium, ratio):
     assert value == (None if ratio is None else Decimal(ratio))
 
 
-def test_the_account_ratio_covers_only_terms_with_a_premium_and_says_how_many():
-    doc = document("a.pdf", one_a_year("A", [2024, 2025, 2026]),
-                   terms=[year(2024), year(2025), year(2026)], valued=FRESH)
-    keys = {y: term_key("GL", *year(y)) for y in (2024, 2025, 2026)}
-    found = history(doc, lookback_years=3, premiums={
-        keys[2024]: Decimal(4000), keys[2025]: None, keys[2026]: Decimal(0)})
-    assert found.loss_ratio == Decimal("25.0") and found.premium == Decimal(4000)
-    assert found.loss_ratio_note == "The loss ratio covers 1 of 3 terms."
-    assert row(found, 2026).loss_ratio is None
-    assert any("premium entered is zero" in n for n in row(found, 2026).cells["GL"].notes)
+def test_the_expired_ratio_takes_both_halves_from_the_same_terms():
+    doc = document("a.pdf", one_a_year("A", [2022, 2024, 2025, 2026]),
+                   terms=[year(2022), year(2024), year(2025), year(2026)], valued=FRESH)
+    keys = {y: term_key("GL", *year(y)) for y in (2022, 2024, 2025, 2026)}
+    found = history(doc, premiums={keys[2022]: Decimal(0), keys[2024]: Decimal(4000),
+                                   keys[2025]: None, keys[2026]: Decimal(1000)})
+    for total in (found.line_totals["GL"], found.account_total):
+        assert (total.incurred, total.premium, total.loss_ratio) == (1000, 4000, Decimal("25.0"))
+        assert total.totals.incurred == 4000  # every claim, in the ratio or not
+        assert total.note == ("GL 2023 not in the file. GL 2022 and 2025 without a premium. "
+                              "2026 term still in force.")
+    assert row(found, 2022).loss_ratio is None
+    assert any("premium entered is zero" in n for n in row(found, 2022).cells["GL"].notes)
+    current = row(found, 2026).cells["GL"]
+    assert current.terms[0].in_force and current.loss_ratio == 100
+    assert "11 months of losses against the full term's premium" in current.notes[-1]
     with pytest.raises(ValueError):
         HistoryRequest(as_of=AS_OF, premiums={keys[2024]: Decimal(-1)})
+
+
+def test_a_ratio_is_withheld_where_one_term_or_line_has_no_premium():
+    one = document("one.pdf", one_a_year("A", [2025]), terms=[year(2025)], valued=FRESH, policy="P-1")
+    two = document("two.pdf", one_a_year("B", [2025]), terms=[year(2025)], valued=FRESH, policy="P-2")
+    wc = document("wc.pdf", one_a_year("W", [2025]), terms=[year(2025)], valued=FRESH,
+                  line=LineOfBusiness.WC, policy="W-1")
+    keys = {t.policy or t.line: t.key for t in history(one, two, wc).terms}
+    some = history(one, two, wc, premiums={keys["P-1"]: Decimal(5000), keys["W-1"]: Decimal(5000)})
+    cells = row(some, 2025).cells
+    assert (cells["GL"].premium, cells["GL"].loss_ratio, cells["WC"].loss_ratio) == (5000, None, 20)
+    assert "No loss ratio" in cells["GL"].notes[-1] and row(some, 2025).loss_ratio is None
+    assert some.account_total.loss_ratio == 20 and some.account_total.incurred == 2000
+    every = history(one, two, wc, premiums={key: Decimal(5000) for key in keys.values()})
+    assert row(every, 2025).loss_ratio == row(every, 2025).cells["GL"].loss_ratio == 20
+
+
+@pytest.mark.parametrize("end, valued, months, in_force", [
+    (date(2027, 1, 1), date(2026, 11, 30), 11, True), (date(2026, 12, 31), date(2026, 12, 14), 11, True),
+    (date(2027, 1, 1), date(2026, 11, 29), 10, True), (date(2026, 7, 1), date(2026, 11, 30), 6, False),
+    (date(2026, 12, 14), date(2026, 12, 14), 11, False), (date(2027, 1, 1), date(2025, 12, 31), 0, True)])
+def test_months_run_to_the_valuation_and_stop_at_the_term(end, valued, months, in_force):
+    term = history(document("a.pdf", one_a_year("A", [2026]), terms=[(date(2026, 1, 1), end)],
+                            valued=valued), lookback_years=1).terms[0]
+    assert (term.months, term.in_force, term.expired) == (months, in_force, not in_force)
 
 
 def test_the_same_number_on_two_rows_of_one_run_is_not_development():
@@ -357,9 +400,38 @@ def test_years_in_a_row_read_as_a_range():
 def test_the_message_is_one_plain_line_per_request():
     found = history(*scenario_documents())
     text = request_message(INSURED, found.requests)
-    assert [line[:2] for line in text.split("\n") if line[:1].isdigit()] == ["1.", "2.", "3."]
+    assert [line[:2] for line in text.split("\n") if line[:1].isdigit()] == ["1.", "2.", "3.", "4."]
     assert "valued Jun 30, 2026. Please send one valued on or after Sep 15, 2026." in text
     assert request_message(INSURED, ()) == ""
+
+
+def test_the_basis_is_asked_once_naming_only_the_carriers_that_do_not_say():
+    def run(name, carrier, **said):
+        doc = document(name, one_a_year(name, [2026]), terms=[year(2026)], valued=FRESH,
+                       carrier=carrier, policy=name)
+        for held in doc.claims:
+            for field, value in said.items():
+                setattr(held, field, value)
+        return doc
+    says = dict(alae_treatment=AlaeTreatment.INCLUDED, deductible_basis=DeductibleBasis.GROSS)
+    quiet = [run("a.pdf", "Alder Mutual"), run("b.pdf", "Alder Mutual"), run("c.pdf", "Birch Casualty")]
+    asked = [r for r in history(*quiet, run("d.pdf", "Cedar Indemnity", **says)).requests
+             if r.kind == "basis"]
+    assert len(asked) == 1 and asked[0].carrier == "Alder Mutual, Birch Casualty"
+    assert "Cedar" not in asked[0].text and "gross or net of the deductible" in asked[0].text
+    half = run("e.pdf", "Cedar Indemnity", alae_treatment=AlaeTreatment.SEPARATE)
+    text = history(half).requests[-1].text
+    assert "ALAE" not in text and text.startswith("Cedar Indemnity: please confirm whether")
+    assert not [r for r in history(run("d.pdf", "Cedar", **says)).requests if r.kind == "basis"]
+
+
+def test_old_runs_with_claims_still_open_are_asked_for_first():
+    old = AS_OF - timedelta(days=200)
+    shut = document("gl.pdf", one_a_year("A", [2026]), terms=[year(2026)], valued=old)
+    still = document("wc.pdf", [claim("W", date(2026, 2, 1), "10", "50")], terms=[year(2026)],
+                     valued=old, line=LineOfBusiness.WC, policy="W-1")
+    asked = [r.line for r in history(shut, still, lookback_years=1).requests if r.kind == "stale"]
+    assert asked == ["WC", "GL"]
 
 
 def test_reported_but_unknown_status_is_not_counted_open():

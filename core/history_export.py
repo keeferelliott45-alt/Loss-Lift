@@ -23,7 +23,7 @@ import io
 import math
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Iterable, Mapping, Sequence
 
 from openpyxl import Workbook
@@ -31,13 +31,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from core.loss_history import LINE_SHORT, day, listed
+from core.loss_history import (
+    LINE_SHORT, BrokerRequest, day, listed, request_message,
+)
 from core.xlsx_safety import REDACTED_VALUE, RedactionPolicy, TextPolicy
 
 SHEETS = ("Loss history", "Claims", "Loss history for application", "Open items",
           "Broker request", "Sources")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 NOT_PRINTED = "not printed"
+_EXPIRED = "Expired terms"
 
 MONEY_FORMAT = "#,##0.00;[Red]-#,##0.00"
 DATE_FORMAT = "yyyy-mm-dd"
@@ -138,7 +141,12 @@ def _line(value: str | None) -> str | None:
 def _state(cell: Mapping[str, Any]) -> str:
     if cell["state"] == "stale" and cell["age_days"] is not None:
         return f"Too old ({cell['age_days']} days)"
-    return _STATES[cell["state"]]
+    if not cell["in_force"]:
+        return _STATES[cell["state"]]
+    held = "" if cell["state"] == "current" else f"{_STATES[cell['state']]}, "
+    months = "" if cell["months"] is None else (
+        f", {cell['months']} month{'' if cell['months'] == 1 else 's'}")
+    return f"{held}{'in' if held else 'In'} force{months}"
 
 
 def _counted(view: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -155,6 +163,12 @@ def _basis(view: Mapping[str, Any]) -> str:
     return (f"Loss history as of {day(date.fromisoformat(settings['as_of']))}. "
             f"{settings['lookback_years']} policy years; loss runs valued within "
             f"{settings['max_age_days']} days.")
+
+
+def _ratio_basis(view: Mapping[str, Any]) -> str:
+    as_of = day(date.fromisoformat(view["settings"]["as_of"]))
+    return (f"Loss ratio is incurred to premium, not developed. Expired terms are those that "
+            f"ended by {as_of} and have a premium.")
 
 
 # --------------------------------------------------------------------------
@@ -271,13 +285,14 @@ class _Table:
 
 def _history_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> None:
     table = _Table(sheet, words, _heading(view, words),
-                   [_basis(view), words.quoted(view["account"]["status_label"]) + "."], [
+                   [_basis(view), words.quoted(view["account"]["status_label"]) + ".",
+                    _ratio_basis(view)], [
         ("Policy year", 13, "wrap"), ("Line", 11, "wrap"), ("Carrier", 23, "wrap"),
         ("Policy", 16, "wrap"), ("Term start", 12, "date"), ("Term end", 12, "date"),
         ("Valued", 12, "date"), ("Claims", 7, "count"), ("Open", 6, "count"),
         ("Paid", 13, "money"), ("Reserve", 13, "money"), ("Recovery", 12, "money"),
         ("Incurred", 13, "money"), ("Largest claim", 13, "money"), ("Premium", 13, "money"),
-        ("Loss ratio", 8, "ratio"), ("State", 19, "text"), ("Note", 42, "wrap")])
+        ("Loss ratio", 8, "ratio"), ("State", 24, "wrap"), ("Note", 42, "wrap")])
 
     def figures(entry: Mapping[str, Any]) -> list[Any]:
         return [entry["claims"], entry["open"],
@@ -297,13 +312,23 @@ def _history_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
                           red=(17,) if part["state"] in ("review", "missing", "stale") else ())
         table.add([year["label"], "All lines", None, None, _date(year["start"]),
                    _date(year["end"]), None, *figures(year), _money(year["largest"]),
-                   _money(year["premium"]), _percent(year["loss_ratio"]), None,
-                   words.quoted(year["note"])], strong=True)
+                   None, None, None, words.quoted(year["note"])], strong=True)
+
+    # Two rows a line: every claim, then the expired terms a ratio can be
+    # taken over, with the incurred and the premium it is taken from.
+    blank = [None] * 5
     metrics = view["metrics"]
-    notes = " ".join(n for n in (metrics["incurred_note"], metrics["loss_ratio_note"]) if n)
-    table.add(["All years", "All lines", None, None, None, None, None, *figures(metrics), None,
-               _money(metrics["premium"]), _percent(metrics["loss_ratio"]), None,
-               words.quoted(notes)], strong=True)
+    totals = [(_line(line), view["line_totals"][line]) for line in view["lines"]]
+    for name, total in (*totals, ("All lines", view["account_total"])):
+        whole = name == "All lines"
+        note = " ".join(filter(None, (metrics["incurred_note"], metrics["recovery_note"])))
+        table.add(["All years", name, *blank,
+                   *(figures(metrics) if whole else [total["claims"], total["open"], None, None,
+                                                     None, _money(total["incurred"])]),
+                   None, None, None, None, words.quoted(note) if whole else None], strong=whole)
+        table.add([_EXPIRED, name, *blank, *[None] * 5, _money(total["incurred_expired"]), None,
+                   _money(total["premium_expired"]), _percent(total["loss_ratio_expired"]), None,
+                   words.quoted(total["note"])], strong=whole)
     table.finish()
 
 
@@ -416,7 +441,8 @@ def _items_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> No
 
 def _request_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> None:
     kinds = {"missing": "Not in the file", "stale": "Valued too long ago",
-             "dropped": "Claim no longer listed", "unread": "Could not be opened"}
+             "dropped": "Claim no longer listed", "basis": "Basis not stated",
+             "unread": "Could not be opened"}
     table = _Table(sheet, words, "Broker request", ["What to ask the broker for."], [
         ("#", 4, "count"), ("Why", 23, "text"), ("Line", 11, "wrap"), ("Carrier", 22, "wrap"),
         ("Policy", 16, "wrap"), ("Policy years", 22, "wrap"), ("Request", 74, "wrap")])
@@ -442,19 +468,23 @@ def _sources_sheet(sheet: Worksheet, view: Mapping[str, Any], words: _Words) -> 
         ("Policy", 16, "wrap"), ("Valued", 12, "date"), ("Days old", 6, "count"),
         ("Pages", 6, "count"), ("Loss runs", 6, "count"), ("Claims", 7, "count"),
         ("Read", 9, "text"), ("Carrier's total", 13, "money"), ("Our total", 13, "money"),
-        ("Total checked", 15, "text"), ("Note", 36, "wrap"), ("SHA-256", 36, "wrap")])
+        ("Total checked", 15, "text"), ("ALAE", 11, "text"), ("Deductible", 11, "text"),
+        ("Note", 36, "wrap"), ("SHA-256", 36, "wrap")])
     for entry in view["documents"]:
         tie = entry["tie"] or {"printed": None, "extracted": None, "field": None, "ties": True}
         note = " ".join(filter(None, [entry["reason"],
                                       "Set aside by a reviewer." if entry["set_aside"] else None]))
         read = entry["status"] != "not_read"
+        basis = entry["basis"] or {"alae": None, "deductible": None}
         table.add([
             entry["position"], words.hidden(entry["filename"]), entry["outcome"].capitalize(),
             _STATUSES[entry["status"]], entry["carrier"], _line(entry["line"]),
             words.hidden(entry["policy"]), _date(entry["valued_at"]), entry["age_days"],
             entry["pages"], entry["runs"] if read else None, entry["claims"] if read else None,
             entry["method"], _money(tie["printed"]), _money(tie["extracted"]),
-            (tie["field"] or "").replace("_", " ") or None, words.quoted(note) or None,
+            (tie["field"] or "").replace("_", " ") or None,
+            (basis["alae"] or "").capitalize() or None,
+            (basis["deductible"] or "").capitalize() or None, words.quoted(note) or None,
             entry["sha256"]], red=() if tie["ties"] else (15,))
     table.finish()
 
@@ -502,16 +532,33 @@ def application_to_bytes(view: Mapping[str, Any], results: Mapping[str, Any], *,
     return buffer.getvalue()
 
 
-def request_text(view: Mapping[str, Any], results: Mapping[str, Any], *,
-                 redact: bool = False) -> str:
-    """The message for the broker, as plain text."""
+def request_text(view: Mapping[str, Any], results: Mapping[str, Any], *, redact: bool = False,
+                 exclude: Iterable[str] = (), message: str | None = None,
+                 subject: str | None = None) -> str:
+    """The message for the broker, as plain text.
+
+    ``exclude`` leaves requests out by id. ``message`` is the text as a person
+    edited it, and is then the whole message; ``subject`` goes on a line above.
+    """
     words = _Words(view, _shown(view, results), redact)
-    return words.policy.prepare_text(words.quoted(view["request_message"]))
+    exclude = set(exclude)
+    if message is None:
+        message = view["request_message"]
+        if exclude:
+            # The message names the insured only where the runs agree on one.
+            named = not any(item["id"] == "identity:insured" for item in view["attention"])
+            message = request_message(view["account"]["name"] if named else None, [
+                BrokerRequest(id=r["id"], kind=r["kind"], text=r["text"])
+                for r in view["requests"] if r["id"] not in exclude])
+    if message and subject and subject.strip():
+        message = f"Subject: {' '.join(subject.split())}\n\n{message}"
+    return words.policy.prepare_text(words.quoted(message))
 
 
 def export_name(kind: str, view: Mapping[str, Any]) -> str:
     """A file name with nothing in it from the email or the documents."""
-    stem, suffix = {"workbook": ("loss-history", "xlsx"), "acord": ("application-losses", "xlsx"),
+    stem, suffix = {"workbook": ("loss-history", "xlsx"),
+                    "acord": ("loss-history-for-application", "xlsx"),
                     "summary": ("account-summary", "pdf"),
                     "request": ("broker-request", "txt")}[kind]
     return f"losslift-{stem}-{view['settings']['as_of']}.{suffix}"
@@ -574,11 +621,27 @@ class _Page:
 
 
 def _shown_money(value: str | None) -> str:
-    return "—" if value is None else f"{Decimal(value):,.0f}"
+    return "—" if value is None else (
+        f"{Decimal(value).quantize(Decimal(1), rounding=ROUND_HALF_UP):,}")
 
 
 def _shown_count(value: int | None) -> str:
     return "—" if value is None else str(value)
+
+
+def summary_table(view: Mapping[str, Any]) -> list[list[str]]:
+    """The totals under the year table: rows of text, one column a line and one for all.
+
+    Each ratio stands under the two figures it is worked from.
+    """
+    totals = [view["line_totals"][line] for line in view["lines"]] + [view["account_total"]]
+    return [
+        ["All years, incurred", *(_shown_money(t["incurred"]) for t in totals)],
+        ["Expired terms, incurred", *(_shown_money(t["incurred_expired"]) for t in totals)],
+        ["Expired terms, premium", *(_shown_money(t["premium_expired"]) for t in totals)],
+        ["Expired terms, loss ratio", *(
+            f"{t['loss_ratio_expired']}%" if t["loss_ratio_expired"] else "—" for t in totals)],
+    ]
 
 
 def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
@@ -609,9 +672,8 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
 
         # Years by line.
         lines = view["lines"]
-        columns = [("Policy year", 88.0, False)] + [(_line(line), 92.0, True) for line in lines]
-        columns += [("Claims", 44.0, True), ("Open", 38.0, True), ("Incurred", 78.0, True),
-                    ("Premium", 78.0, True), ("Loss ratio", 54.0, True)]
+        columns = [("Policy year", 118.0, False)] + [(_line(line), 104.0, True) for line in lines]
+        columns += [("All lines", 92.0, True), ("Claims", 44.0, True), ("Open", 38.0, True)]
         scale = min(1.0, (right - _MARGIN) / sum(width for _, width, _ in columns))
         stretch = (right - _MARGIN) / sum(width * scale for _, width, _ in columns)
         edges, at = [], _MARGIN
@@ -639,10 +701,8 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
                 cell = year["cells"][line]
                 values.append(("" if cell["state"] in ("missing", "not_expected")
                                else _shown_money(cell["incurred"]), {}))
-            values += [(_shown_count(year["claims"]), {}), (_shown_count(year["open"]), {}),
-                       (_shown_money(year["incurred"]), {"bold": True}),
-                       (_shown_money(year["premium"]), {}),
-                       (f"{year['loss_ratio']}%" if year["loss_ratio"] else "—", {})]
+            values += [(_shown_money(year["incurred"]), {"bold": True}),
+                       (_shown_count(year["claims"]), {}), (_shown_count(year["open"]), {})]
             row(values, top + 11)
             under = [("", {})]
             for line in lines:
@@ -652,16 +712,19 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
             y = top + 25
         sheet.rule(y)
         metrics = view["metrics"]
-        row([("All years", {}), *[("", {})] * len(lines), (str(metrics["claims"]), {}),
-             (str(metrics["open"]), {}), (_shown_money(metrics["incurred"]), {}),
-             (_shown_money(metrics["premium"]), {}),
-             (f"{metrics['loss_ratio']}%" if metrics["loss_ratio"] else "—", {})],
-            y + 12, bold=True)
-        y += 25
-        notes = [metrics["incurred_note"], metrics["loss_ratio_note"]]
+        counts = [str(metrics["claims"]), str(metrics["open"])]
+        for index, texts in enumerate(summary_table(view)):
+            y += 12
+            row([(text, {}) for text in (*texts, *(counts if index == 0 else ("", "")))], y,
+                bold=index in (0, 3))
+        y += 14
+        notes = [_ratio_basis(view), words.quoted(view["account_total"]["note"]),
+                 # Said already, by what the ratio leaves out, unless there is no total.
+                 words.quoted(metrics["incurred_note"]) if metrics["incurred"] is None else None,
+                 "Whole dollars; the workbook has the cents."]
         if len(view["years"]) > len(years):
             notes.append(f"{len(view['years']) - len(years)} more rows are in the workbook.")
-        for text in sheet.wrap(words.line(words.quoted(" ".join(filter(None, notes)))),
+        for text in sheet.wrap(words.line(" ".join(dict.fromkeys(filter(None, notes)))),
                                right - _MARGIN, 8):
             sheet.write(_MARGIN, y, text, 8, color=quiet)
             y += 10
@@ -671,14 +734,14 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
         half = (right - _MARGIN - 28) / 2
         floor = _PAGE[1] - _MARGIN - 16
         limit = Decimal(view["settings"]["large_loss"])
-        large = sorted((c for c in _counted(view) if c["incurred"] is not None
-                        and Decimal(c["incurred"]) >= limit),
-                       key=lambda c: Decimal(c["incurred"]), reverse=True)
+        rows = {(c["document_id"], c["row_id"]): c for c in view["claims"]}
+        large = [(rows[ref["document_id"], ref["row_id"]], ref["movement"])
+                 for ref in view["large_claims"]]
         base = y
-        sheet.write(_MARGIN, base, f"Claims of {limit:,.0f} or more", 10, bold=True)
+        sheet.write(_MARGIN, base, f"Claims of {limit:,.0f} and over", 10, bold=True)
         base += 15
         shown = 0
-        for claim in large[:_MAX_LARGE]:
+        for claim, moved in large[:_MAX_LARGE]:
             if base + 10 > floor - 10:
                 break
             lost = day(date.fromisoformat(claim["date_of_loss"])) if claim["date_of_loss"] else ""
@@ -689,7 +752,13 @@ def summary_pdf(view: Mapping[str, Any], results: Mapping[str, Any], *,
             sheet.write(_MARGIN + half, base, _shown_money(claim["incurred"]), 9, bold=True,
                         right=True)
             what = words.line(words.hidden(claim["description"]) or "No description printed")
-            sheet.write(_MARGIN, base + 10, sheet.fit(what, half, 8), 8, color=quiet)
+            since = ""
+            if moved:
+                since = f"was {_shown_money(moved['from'])} at " + day(
+                    date.fromisoformat(moved["since"]))
+                sheet.write(_MARGIN + half, base + 10, since, 8, color=quiet, right=True)
+            sheet.write(_MARGIN, base + 10, sheet.fit(what, half - (
+                sheet.width(since, 8) + 10 if since else 0), 8), 8, color=quiet)
             base += 25
             shown += 1
         if not large:

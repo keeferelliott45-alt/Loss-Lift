@@ -22,38 +22,66 @@ Submission + ExtractionResults ─ core/account.py ─ core/loss_history.py ─ 
 
 ```jsonc
 {
+  "account_label": "sample" | null, "sample_note": "one line saying it is synthetic" | null,
   "account":  {"name", "established", "status": "ready|needs_review|incomplete", "status_label",
                "sender", "subject", "received", "source": "email|files"},
   "settings": {"as_of", "lookback_years", "max_age_days", "large_loss"},
-  "metrics":  {"claims", "open", "paid", "reserve", "recovery", "incurred", "incurred_note",
-               "premium", "loss_ratio", "loss_ratio_note", "years_complete", "years_required"},
+  "metrics":  {"claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred", "incurred_note",
+               "premium", "loss_ratio", "loss_ratio_note",   // premium and ratio: expired terms, as account_total
+               "years_complete", "years_required"},
   "lines":    ["GL", "AUTO", "WC"],
-  "documents":[{"id", "attachment_id", "position", "filename", "outcome": "accepted|rejected|duplicate|failed",
+  "documents":[{"id", "attachment_id", "position", "filename", "sha256",
+                "outcome": "accepted|rejected|duplicate|failed",
                 "reason", "set_aside", "status": "clean|needs_review|mapping|not_read",
                 "carrier", "line", "policy", "terms": [["2024-01-01","2025-01-01"]], "valued_at", "age_days", "current",
                 "method": "digital|vision|mixed|sheet", "pages", "runs", "claims",
-                "tie": {"field", "printed", "extracted", "delta", "ties", "page"} , "blocking"}],
-  "years":    [{"key": "2024", "label": "2024–25", "start", "end",
+                "tie": {"field", "printed", "extracted", "delta", "ties", "page"},
+                "basis": {"alae": "included|separate|not stated", "deductible": "gross|net|not stated"},  // null if not read
+                "blocking"}],
+  "years":    [{"key": "2024|outside|unresolved", "label": "2024–25", "start", "end",
                 "cells": {"GL": {"state": "current|stale|review|missing|not_expected", "term_key", "carrier", "policy",
-                                 "start", "end", "valued_at", "age_days", "claims", "open", "paid", "reserve", "recovery", "incurred",
-                                 "premium", "loss_ratio", "note", "document_ids": []}},
-                "claims", "open", "paid", "reserve", "recovery", "incurred", "largest",
+                                 "start", "end", "valued_at", "age_days",
+                                 "claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred",
+                                 "premium", "loss_ratio",
+                                 "in_force", "months",               // months: null with no valuation date or two terms
+                                 "suspect", "corrected",             // bool; count of claims a person changed
+                                 "dropped_count", "dropped_incurred",
+                                 "note", "document_ids": [],
+                                 "terms": [{ /* every field above but document_ids, for one term */ }]}},
+                "claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred", "largest",
                 "premium", "loss_ratio", "note"}],
-  "attention":[{"id", "kind": "mismatch|finding|missing|stale|dropped|development|attachment|identity",
+  "line_totals":   {"GL": {"claims", "open", "incurred",
+                           "premium_expired", "incurred_expired", "loss_ratio_expired", "note"}},
+  "account_total": { /* the same fields, all lines */ },
+  "large_claims":  [{"document_id", "row_id", "movement": {"from", "to", "delta", "since"} | null}],
+  "attention":[{"id", "kind": "mismatch|finding|missing|stale|dropped|development|basis|attachment|identity",
                 "level": "blocking|ask|watch", "title", "detail",
-                "document_id", "claim_row_id", "field", "expected", "actual", "delta", "page", "rule", "request_id"}],
-  "claims":   [{"row_id", "document_id", "run_id", "number", "line", "carrier", "policy", "year",
+                "document_id", "attachment_id", "claim_row_id", "field", "expected", "actual", "delta", "page", "rule",
+                "request_id",
+                "findings": [{"document_id", "run_id", "rule", "severity", "blocks", "reviewed", "message",
+                              "claim_number", "claim_row_id", "field", "expected", "actual", "delta", "page"}]}],
+  "claims":   [{"row_id", "document_id", "run_id", "number", "line", "carrier", "policy",
+                "year",   // a years[].key; null for a claim of another insured, listed and not counted
                 "date_of_loss", "date_reported", "status", "description", "claimant",
                 "paid", "reserve", "recovery", "incurred", "valued_at",
                 "history": [{"valued_at", "incurred", "document_id"}], "development",
-                "page", "method": "digital|vision|manual", "trusted", "note", "dropped",
-                "edits": {"incurred_total": {"from", "to"}}}],
-  "requests": [{"id", "kind": "missing|stale|dropped|unread", "carrier", "line", "policy", "term", "text"}],
+                "page", "method": "digital|vision|manual|sheet", "trusted", "note", "dropped",
+                "edits": {"incurred_total": {"from", "to"}}}],   // only fields that differ from what was read
+  "requests": [{"id", "kind": "missing|stale|dropped|basis|unread", "carrier", "line", "policy", "term", "text"}],
   "request_message": "plain text for the broker"
 }
 ```
 
 Loss-ratio values are percentages as strings with one decimal (`"42.7"`).
+
+- A year can hold two terms of one line (a carrier change, a second policy). The
+  cell then has `term_key: null` and each entry of `terms` takes its own premium.
+- Two rows can follow the policy years: `outside` (its run states no term
+  covering the date of loss, or it has none) and `unresolved` (the date falls in
+  two stated terms). Their claims count in the line and account totals.
+- An attention item merges everything one run raised; `findings` keeps each one.
+- `account_label` and `sample_note` are passed to `build_view` by whoever loads
+  the sample, and are null for a real account.
 
 ## Events (screen → Python)
 
@@ -67,8 +95,12 @@ Loss-ratio values are percentages as strings with one decimal (`"42.7"`).
 | `settings` | `as_of, lookback_years, max_age_days` | recompute |
 | `aside` | `attachment_id, aside` | `Submission.set_attachment_aside` |
 | `evidence` | `document_id, row_id, field` or `document_id, total_field` or `document_id, page` | answered in `evidence` |
-| `export` | `kind: workbook\|summary\|acord\|request, redact` | answered in `download` |
+| `export` | `kind: workbook\|summary\|acord\|request, redact` | answered in `download`; `acord` is the file called "Loss history for application" |
+| | with `kind: request`: `exclude: [request ids]`, `message`, `subject` | leaves those requests out; `message` is the text as edited and replaces the list; `subject` is a line above it (`history_export.request_text`) |
 | `open_document` | `document_id` | the document's own mapping/review screens |
+| `files` | `files: [{name, b64}]` | intake: an email (.eml) or loss runs dropped or chosen |
+| `sample` | | intake: loads the synthetic submission, with its label and note |
+| `close` | | back to intake |
 
 Answers travel beside the view: `evidence: {document_id, row_id, field, page, pages, image (data URL),
 box: [x0,y0,x1,y1] as fractions of the page or null, cell_box or null, note, printed_text, method}`,
@@ -85,9 +117,35 @@ box: [x0,y0,x1,y1] as fractions of the page or null, cell_box or null, note, pri
 - **Currency**: a run is `stale` when its valuation date is more than
   `max_age_days` before `as_of`. No valuation date is `review`, never current.
   Where a term has several valuations the latest one decides.
-- **Premium** is typed by a person (`manual`), never read or inferred. Loss
-  ratio = incurred ÷ premium for terms that have both; the account ratio covers
-  only those terms and says how many. No premium, no ratio.
+- **Premium** is typed by a person (`manual`), never read or inferred.
+- **Loss ratio** = incurred ÷ premium, not developed, and both always cover the
+  same terms. No premium or no known incurred, no ratio.
+  - A cell has one only when every term in it has both. A year's
+    (`years[].loss_ratio`) needs both for every term that starts in it; the
+    screen and the files do not show it.
+  - Totals use **expired** terms: ended on or before `as_of`, with a premium and a
+    known incurred. `incurred_expired` and `premium_expired` are exactly those
+    terms, and `note` names what is left out. `incurred`, `claims` and `open`
+    beside them count every claim.
+  - The term in force is never in a total ratio. Its cell has `in_force` and
+    `months`: whole months from its start through the valuation date, at most the
+    length of the term.
+- **Suspect**: the cell counting the claim an open mismatch points at. When the
+  difference cannot be put down to one claim, no cell is suspect.
+- **Dropped**: a claim missing from the latest run is counted at its last value;
+  `dropped_count` and `dropped_incurred` say how much of the cell that is.
+- **Recovery** is null when a run prints none, and `recovery_note` says so. A
+  printed zero is a zero.
+- **Basis**: whether amounts include ALAE and are gross or net of the deductible
+  is `not stated` unless every claim of the run says the same. It is one request
+  for the account, naming the carriers that do not say, and a `watch` item: it
+  does not hold a clean account back.
+- **Stale** cells keep their figures. Old runs with claims still open are asked
+  for first.
 - **Trust**: a cell drawn from a run that is not CLEAN is `review` whatever else
-  is true, and its ratio says so.
+  is true, and its ratio says so. Where the account's total is withheld (a second
+  insured, another currency, a file awaiting its columns) every money figure in
+  `line_totals` and `account_total` is null and `note` says why.
+- **Files** follow the same rule: every ratio in the workbook and the one-page
+  summary sits beside the incurred and premium it is worked from.
 - `as_of` defaults to the day the email was sent, else today.

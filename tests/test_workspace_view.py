@@ -12,11 +12,11 @@ from decimal import Decimal
 import pytest
 
 from core.review import blocks_trust, canonical_status
-from core.schema import DocumentStatus, LogicalRun, RunConfidence, SourceMethod
+from core.schema import DocumentStatus, LogicalRun, RunConfidence
 from core.submission import IntakeOutcome, ProcessingState, summarise_submission
 from core.workspace import build_view, default_request, order_attention, parse_premium
 from tests.workspace_fixtures import (
-    AS_OF, INSURED, MISREAD, claim, document, result, results, scenario, scenario_premiums,
+    AS_OF, INSURED, MISREAD, SAMPLE, claim, document, result, results, scenario, scenario_premiums,
     scenario_request, year,
 )
 
@@ -27,13 +27,15 @@ SHAPE = {
     "account": {"name", "established", "status", "status_label", "sender", "subject", "received",
                 "source"},
     "settings": {"as_of", "lookback_years", "max_age_days", "large_loss"},
-    "metrics": {"claims", "open", "paid", "reserve", "recovery", "incurred", "incurred_note",
+    "metrics": {"claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred",
+                "incurred_note",
                 "premium", "loss_ratio", "loss_ratio_note", "years_complete", "years_required"},
     "documents": {"id", "attachment_id", "position", "filename", "sha256", "outcome", "reason",
                   "set_aside", "status", "carrier", "line", "policy", "terms", "valued_at",
-                  "age_days", "current", "method", "pages", "runs", "claims", "tie", "blocking"},
+                  "age_days", "current", "method", "pages", "runs", "claims", "tie", "basis",
+                  "blocking"},
     "years": {"key", "label", "start", "end", "cells", "claims", "open", "paid", "reserve",
-              "recovery", "incurred", "largest", "premium", "loss_ratio", "note"},
+              "recovery", "recovery_note", "incurred", "largest", "premium", "loss_ratio", "note"},
     "attention": {"id", "kind", "level", "title", "detail", "document_id", "attachment_id",
                   "claim_row_id", "field", "expected", "actual", "delta", "page", "rule",
                   "request_id", "findings"},
@@ -42,10 +44,14 @@ SHAPE = {
                "reserve", "recovery", "incurred", "valued_at", "history", "development", "page",
                "method", "trusted", "note", "dropped", "edits"},
     "requests": {"id", "kind", "carrier", "line", "policy", "term", "text"},
+    "account_total": {"claims", "open", "incurred", "premium_expired", "incurred_expired",
+                      "loss_ratio_expired", "note"},
+    "large_claims": {"document_id", "row_id", "movement"},
 }
 CELL = {"state", "term_key", "carrier", "policy", "start", "end", "valued_at", "age_days",
-        "claims", "open", "paid", "reserve", "recovery", "incurred", "premium", "loss_ratio",
-        "note", "document_ids", "terms"}
+        "claims", "open", "paid", "reserve", "recovery", "recovery_note", "incurred", "premium",
+        "loss_ratio", "in_force", "months", "suspect", "dropped_count", "dropped_incurred",
+        "corrected", "note", "document_ids", "terms"}
 
 
 def view_of(**kwargs):
@@ -63,13 +69,18 @@ def titles(view, level=None):
 
 def test_the_view_has_exactly_the_contracts_shape_and_is_plain_json():
     view = view_of()
-    assert set(view) == set(SHAPE) | {"lines", "request_message"}
+    assert set(view) == set(SHAPE) | {"lines", "request_message", "line_totals",
+                                      "account_label", "sample_note"}
     for key, fields in SHAPE.items():
         for entry in view[key] if isinstance(view[key], list) else [view[key]]:
             assert set(entry) == fields, key
     for y in view["years"]:
         assert set(y["cells"]) == set(view["lines"])
         assert all(set(cell) == CELL for cell in y["cells"].values())
+        assert all(set(term) == CELL - {"document_ids", "terms"}
+                   for cell in y["cells"].values() for term in cell["terms"])
+    assert list(view["line_totals"]) == view["lines"]
+    assert all(set(total) == SHAPE["account_total"] for total in view["line_totals"].values())
     assert json.loads(json.dumps(view)) == view
     money = [c[f] for c in view["claims"] for f in ("paid", "reserve", "recovery", "incurred")]
     assert all(re.fullmatch(r"-?\d+\.\d\d", value) for value in money)
@@ -107,7 +118,8 @@ def test_the_scenario_asks_its_questions_in_order():
         "GL 2022 and 2024 are valued 167 days before submission",
         "GL claim FC-25-0152 is missing from the later run",
         "GL claim FC-25-0131 went up by 83,500.00",
-        "2 notes on runs that tie",
+        "Not every loss run says how expense and the deductible are treated",
+        "1 note on runs that tie",
     ]
 
 
@@ -118,10 +130,10 @@ def test_a_mismatch_is_one_item_naming_the_claim_that_explains_it():
     auto = found["doc-auto"]
     wrong = next(c for c in auto.document.claims if c.claim_number == MISREAD)
     assert (item["claim_row_id"], item["field"], item["page"]) == (wrong.row_id, "incurred_total", 3)
-    assert (item["expected"], item["actual"], item["delta"]) == ("96732.15", "146732.15", "50000.00")
+    assert (item["expected"], item["actual"], item["delta"]) == ("134832.15", "184832.15", "50000.00")
     assert len(item["findings"]) == len(auto.reconciliation.findings)  # merged, none lost
     tie = next(d["tie"] for d in view["documents"] if d["id"] == "doc-auto")
-    assert tie == {"field": "incurred_total", "printed": "96732.15", "extracted": "146732.15",
+    assert tie == {"field": "incurred_total", "printed": "134832.15", "extracted": "184832.15",
                    "delta": "50000.00", "ties": False, "page": 4}
 
 
@@ -140,7 +152,7 @@ def test_status_moves_only_as_far_as_the_questions_allow():
         "needs_review", "Needs review: 1 thing to settle before use")
     fixed = view_of(aside=True, corrected=True)["account"]
     assert (fixed["status"], fixed["status_label"]) == (
-        "needs_review", "Every run is reconciled; 3 questions for the broker")
+        "needs_review", "Every run is reconciled; 4 questions for the broker")
     whole = files(document("a.pdf", [claim("A", date(2026, 2, 1), "10")], **ONE), lookback_years=1)
     assert whole["account"]["status"] == "ready"
 
@@ -161,7 +173,7 @@ def test_two_insureds_are_not_combined_and_no_claim_disappears():
     view = files(one, more, other)
     assert view["account"]["name"] == INSURED and view["account"]["established"] is False
     assert view["metrics"]["incurred"] is None and "more than one insured" in view["metrics"]["incurred_note"]
-    assert view["metrics"]["loss_ratio"] is None
+    assert view["metrics"]["loss_ratio"] is None and view["line_totals"]["GL"]["incurred"] is None
     assert view["attention"][0]["title"] == "The loss runs name 2 insureds"
     stranger = next(c for c in view["claims"] if c["number"] == "Z")
     assert stranger["year"] is None and "Someone Else Inc" in stranger["note"]
@@ -231,13 +243,110 @@ def test_a_packets_runs_are_separate_questions():
 
 def test_a_corrected_cell_shows_what_was_read_and_what_was_typed():
     submission, found = scenario(corrected=True)
-    fixed = next(c for c in found["doc-auto"].document.claims if c.claim_number == MISREAD)
-    fixed.edited_fields, fixed.original_values = ["incurred_total"], {"incurred_total": "68400.00"}
-    fixed.read_method, fixed.source_method = SourceMethod.VISION, SourceMethod.MANUAL
-    view = build_view(submission, found, request=scenario_request())
+    view = build_view(submission, found, request=scenario_request(), premiums=scenario_premiums())
     row = next(c for c in view["claims"] if c["number"] == MISREAD)
     assert row["edits"] == {"incurred_total": {"from": "68400.00", "to": "18400.00"}}
     assert row["method"] == "vision"
+    before = {y["key"]: y["cells"]["AUTO"] for y in view_of()["years"]}
+    after = {y["key"]: y["cells"]["AUTO"] for y in view["years"]}
+    assert (before["2024"]["loss_ratio"], after["2024"]["loss_ratio"]) == ("215.7", "101.8")
+    assert [k for k, cell in after.items() if cell["corrected"]] == ["2024"]
+    assert not any(cell["corrected"] for cell in before.values())
+    # Put back what was read, and nothing is corrected any more.
+    fixed = next(c for c in found["doc-auto"].document.claims if c.claim_number == MISREAD)
+    fixed.incurred_total = Decimal("68400")
+    again = build_view(submission, found, request=scenario_request())
+    assert next(c for c in again["claims"] if c["number"] == MISREAD)["edits"] == {}
+
+
+def test_only_the_cell_an_open_mismatch_points_at_is_suspect():
+    def marked(view):
+        return [(y["key"], line) for y in view["years"] for line, cell in y["cells"].items()
+                if cell["suspect"]]
+    assert marked(view_of()) == [("2024", "AUTO")] and marked(view_of(corrected=True)) == []
+    nobody = document("a.pdf", [claim("A", date(2026, 2, 1), "10", row=1),
+                                claim("B", date(2026, 2, 1), "90", row=2)],
+                      totals={"incurred_total": Decimal("80")}, **ONE)
+    assert marked(files(nobody)) == []
+    # Two claims that each fail their own arithmetic are both pointed at.
+    both = document("b.pdf", [claim("A", date(2026, 2, 1), "10", incurred="11", row=1),
+                              claim("B", date(2025, 2, 1), "10", incurred="12", row=2)],
+                    terms=[year(2025), year(2026)], valued=FRESH)
+    assert marked(files(both, lookback_years=2)) == [("2026", "GL"), ("2025", "GL")]
+
+
+def test_cells_say_what_is_in_force_and_what_comes_from_a_dropped_claim():
+    cells = {y["key"]: y["cells"]["GL"] for y in view_of()["years"]}
+    assert [cells[k]["in_force"] for k in sorted(cells)] == [False] * 4 + [True]
+    assert (cells["2026"]["months"], cells["2025"]["months"], cells["2023"]["months"]) == (11, 12, None)
+    assert (cells["2025"]["dropped_count"], cells["2025"]["dropped_incurred"]) == (1, "12500.00")
+    assert (cells["2026"]["dropped_count"], cells["2026"]["dropped_incurred"]) == (0, None)
+    assert (cells["2024"]["state"], cells["2024"]["claims"], cells["2024"]["open"]) == ("stale", 3, 1)
+    stale = next(i for i in view_of()["attention"] if i["kind"] == "stale")
+    assert stale["detail"].startswith("2024 has 1 claim still open.")
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"corrected": True}])
+def test_line_totals_are_the_sum_of_their_own_cells(kwargs):
+    view = view_of(**kwargs)
+    for line, total in view["line_totals"].items():
+        cells = [y["cells"][line] for y in view["years"] if y["cells"][line]["incurred"]]
+        assert Decimal(total["incurred"]) == sum(Decimal(c["incurred"]) for c in cells)
+        assert (total["claims"], total["open"]) == tuple(
+            sum(c[f] for c in cells) for f in ("claims", "open"))
+        over = [c for c in cells if not c["in_force"] and c["premium"]]
+        assert Decimal(total["premium_expired"]) == sum(Decimal(c["premium"]) for c in over)
+        assert Decimal(total["incurred_expired"]) == sum(Decimal(c["incurred"]) for c in over)
+    for field in ("incurred", "premium_expired", "incurred_expired"):
+        assert Decimal(view["account_total"][field]) == sum(
+            Decimal(t[field]) for t in view["line_totals"].values())
+    assert view["metrics"]["loss_ratio"] == view["account_total"]["loss_ratio_expired"]
+
+
+def test_an_account_with_one_line_totals_only_that_line():
+    submission, found = scenario(aside=True)
+    found = {"doc-wc": found["doc-wc"]}
+    submission.attachments = submission.attachments[:1]
+    view = build_view(submission, found, request=scenario_request(), premiums=scenario_premiums())
+    assert view["lines"] == ["WC"] and view["account"]["status"] == "ready"
+    assert view["metrics"]["incurred"] == view["account_total"]["incurred"] == "128328.25"
+    assert {**view["account_total"]} == view["line_totals"]["WC"]
+    assert Decimal(view["metrics"]["incurred"]) == sum(Decimal(y["incurred"]) for y in view["years"])
+
+
+def test_large_claims_are_biggest_first_with_dated_movement():
+    view = view_of()
+    rows = {(c["document_id"], c["row_id"]): c for c in view["claims"]}
+    large = [rows[ref["document_id"], ref["row_id"]] for ref in view["large_claims"]]
+    assert [c["number"] for c in large] == [
+        "FC-25-0131", MISREAD, "BA-260811-01", "QW23-0317", "OGL-24-118"]
+    assert [ref["movement"] for ref in view["large_claims"]] == [
+        {"from": "45000.00", "to": "128500.00", "delta": "83500.00", "since": "2025-12-31"},
+        None, None, None, None]
+
+
+def test_a_recovery_column_that_is_not_printed_is_said_not_zeroed():
+    view = files(document("a.pdf", [claim("A", date(2026, 2, 1), "10", "0", None)], totals={}, **ONE),
+                 lookback_years=1)
+    for held in (view["metrics"], view["years"][0], view["years"][0]["cells"]["GL"]):
+        assert (held["recovery"], held["recovery_note"]) == (None, "Recovery is not printed.")
+        assert held["incurred"] == "10.00"
+
+
+def test_the_basis_question_is_one_item_and_does_not_hold_a_clean_account():
+    view = files(document("a.pdf", [claim("A", date(2026, 2, 1), "10")], **ONE), lookback_years=1)
+    assert view["account"]["status"] == "ready"
+    assert view["documents"][0]["basis"] == {"alae": "not stated", "deductible": "not stated"}
+    item = next(i for i in view["attention"] if i["kind"] == "basis")
+    assert (item["level"], item["request_id"]) == ("watch", "basis")
+    assert {f["rule"] for f in item["findings"]} == {"R-18"} and len(item["findings"]) == 2
+    assert [r["kind"] for r in view["requests"]] == ["basis"]
+
+
+def test_the_sample_says_it_is_one():
+    view = build_view(*scenario(), request=scenario_request(), **SAMPLE)
+    assert view["account_label"] == "sample" and "Synthetic sample" in view["sample_note"]
+    assert view_of()["account_label"] is None and view_of()["sample_note"] is None
 
 
 def test_a_year_with_no_run_at_all_shows_no_figures():
@@ -253,7 +362,7 @@ def test_premiums_are_echoed_per_term_and_blank_means_none():
     assert cells["2025"]["term_key"] == "GL|2025-01-01|2026-01-01"
     assert (cells["2025"]["premium"], cells["2026"]["premium"]) == ("74300.00", None)
     assert cells["2026"]["loss_ratio"] is None and cells["2023"]["term_key"] is None
-    assert view["metrics"]["loss_ratio_note"].startswith("The loss ratio covers 13 of 14 terms.")
+    assert view["metrics"]["loss_ratio_note"].startswith("Expired terms only. GL 2023 not in the")
 
 
 @pytest.mark.parametrize("text, value", [

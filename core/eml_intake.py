@@ -85,7 +85,8 @@ REASON_NOT_PDF = "Its contents are not a PDF, whatever its name or type says."
 REASON_NESTED_EMAIL = "It is an attached email. Save its attachments and upload them directly."
 REASON_ARCHIVE = "It is an archive (ZIP or similar). Extract the loss runs and upload them directly."
 REASON_EXECUTABLE = "It is a program or script, which LossLift never opens."
-REASON_UNSUPPORTED = "LossLift reads loss runs in PDF only; this file type is not supported."
+REASON_UNSUPPORTED = ("From an email, LossLift reads PDF loss runs. "
+                      "Upload a spreadsheet loss run on its own.")
 REASON_UNSAFE_NAME = ("Its file name contains a path or control characters, which LossLift "
                       "refuses rather than guess at.")
 REASON_UNDECODABLE = "Its contents could not be decoded from the email."

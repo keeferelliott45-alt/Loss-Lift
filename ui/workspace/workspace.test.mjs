@@ -8,7 +8,7 @@ for (const from of [process.env.JSDOM_FROM, import.meta.url, '/home/claude/tools
   try { if (from) ({ JSDOM } = createRequire(from)('jsdom')); if (JSDOM) break } catch { /* try the next place */ }
 }
 if (!JSDOM) { console.log('skipped: jsdom is not installed'); process.exit(0) }
-const { mount, mountIntake, readAmount } = await import('./workspace.js')
+const { closeUp, mount, mountIntake, readAmount } = await import('./workspace.js')
 
 const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABZYAAARRCAYAAAB3fBCuAAAA'
 const copy = (value) => JSON.parse(JSON.stringify(value))
@@ -76,12 +76,12 @@ const tests = {
     const s = open()
     assert.deepEqual([s.sent[0].type, s.sent[0].document_id, s.sent[0].total_field], ['evidence', 'auto', 'incurred_total'])
     assert.match(s.one('.verdict').textContent, /over by50,000.00/)
-    assert.match(s.one('.standing').textContent, /Workers’ comp is complete.*Auto is 50,000.00 away.*GL 2025 is not in the file/)
+    assert.match(s.one('.standing').textContent, /^Auto is 50,000.00 over the carrier’s own total. GL 2025 is not in the file. Workers’ comp is complete/)
   },
   'a missing amount says so and is never a zero'() {
     const s = open()
     s.button('Claims').click()
-    const row = s.all('.claims tbody')[1]
+    const row = s.all('.claims .claim').find((el) => el.textContent.includes('WC-2'))
     assert.match(row.textContent, /not printed/)
     assert.doesNotMatch(row.textContent, /(^|[^\d])0\.00/)
   },
@@ -170,7 +170,7 @@ const tests = {
     assert.match(s.one('.caption').textContent, /BA-2/)
     line('BA-1').click()
     assert.equal(s.one('.row-mark'), null)
-    assert.match(s.one('.caption').textContent, /68,400.00.*scan, so the row is not marked/)
+    assert.match(s.one('.caption').textContent, /Find BA-1, Total Incurred. We read 68,400.00.*scan/)
     const n = s.sent.length
     line('BA-2').click()
     assert.equal(s.sent.length, n, 'a page already seen is not asked for again')
@@ -187,9 +187,9 @@ const tests = {
     const s = open()
     s.button('Claims').click()
     s.all('.pick').find((el) => el.textContent === 'Auto').click()
-    assert.equal(s.all('.claims tbody').length, 2)
+    assert.equal(s.all('.claims .claim').length, 2)
     s.all('.pick').find((el) => el.textContent.startsWith('25,000')).click()
-    assert.equal(s.all('.claims tbody').length, 1)
+    assert.equal(s.all('.claims .claim').length, 1)
     s.all('.pick').find((el) => el.textContent === 'Open').click()
     assert.match(s.one('.empty').textContent, /No claim matches/)
   },
@@ -199,7 +199,7 @@ const tests = {
     const box = s.all('.ask input')[0]
     box.checked = false
     box.dispatchEvent(new s.window.Event('change', { bubbles: true }))
-    assert.equal(s.one('.message').textContent, 'Hello,\n\n1. WC 2024: a newer run.\n\nThank you.')
+    assert.equal(s.one('.message').value, 'Hello,\n\n1. WC 2024: a newer run.\n\nThank you.')
   },
   'an error is said once and stops the waiting'() {
     const s = open()
@@ -239,15 +239,171 @@ const tests = {
     n.key(n.one('.pane'), 'Escape')
     assert.ok(!n.one('.ll').hasAttribute('data-big'))
     const empty = open({ account: {}, settings: {}, metrics: {}, lines: [], documents: [], years: [], attention: [], claims: [], requests: [], request_message: '' })
-    for (const tab of ['Claims', 'Documents', 'Broker request', 'Loss history']) empty.button(tab).click()
     assert.equal(empty.sent.length, 0)
+    assert.equal(empty.one('.tabs'), null, 'nothing to look through and nothing to export')
+    assert.equal(empty.button('Export'), undefined)
+    empty.button('Choose files').click()
+    assert.equal(empty.sent.at(-1).type, 'close')
+  },
+  'the wordmark goes back to the submissions'() {
+    const s = open()
+    s.one('.brand').click()
+    const { nonce, ...event } = s.sent.at(-1)
+    assert.ok(nonce)
+    assert.deepEqual(event, { type: 'close' })
+  },
+  'one button under the difference checks, corrects and saves'() {
+    const s = open()
+    const act = () => s.one('.act')
+    assert.equal(act().textContent, 'Check the figure')
+    act().click()
+    assert.ok(s.one('.ll').hasAttribute('data-big'))
+    assert.match(s.active().textContent, /68,400.00/, 'focus lands on the figure in question')
+    const desk = [...s.one('.desk').children].map((el) => el.className.split(' ')[0])
+    assert.deepEqual(desk, ['proof', 'tape'], 'the page is left of the tape')
+    assert.equal(act().textContent, 'Correct this figure')
+    act().click()
+    assert.equal(s.active(), s.one('.edit'))
+    s.type(s.one('.edit'), '18400')
+    assert.equal(act().textContent, 'Save the figure')
+    act().click()
+    assert.deepEqual([s.sent.at(-1).type, s.sent.at(-1).value], ['edit', '18400.00'])
+    assert.ok(act().hasAttribute('disabled'), 'a second press cannot start another edit')
+  },
+  'a correction says what it changed, from the figures before and after, and forgets it on undo'() {
+    const before = copy(VIEW)
+    Object.assign(before.years[0].cells.AUTO, { premium: '43900.00', loss_ratio: '156.0' })
+    before.line_totals = { AUTO: { incurred: '68500.00', incurred_expired: '68500.00', premium_expired: '43900.00', loss_ratio_expired: '156.0', note: null } }
+    const after = corrected()
+    Object.assign(after.years[0].cells.AUTO, { premium: '43900.00', loss_ratio: '42.1', corrected: 1 })
+    after.line_totals = { AUTO: { ...before.line_totals.AUTO, incurred: '18500.00', incurred_expired: '18500.00', loss_ratio_expired: '42.1' } }
+    const s = open(before)
+    assert.equal(s.one('.effect'), null)
+    s.api.update({ view: after })
+    assert.deepEqual(s.all('.effect div').map((el) => el.textContent), ['Auto 2025 loss ratio156.0% to 42.1%', 'Auto, expired years156.0% to 42.1%'])
+    assert.match(s.one('.history .blue').textContent, /1 corrected/)
+    s.api.update({ view: copy(after) })
+    assert.equal(s.all('.effect div').length, 2, 'it stays until the correction is taken back')
+    s.api.update({ view: before })
+    assert.equal(s.one('.effect'), null)
+  },
+  'only the figure in question is red; the rest of its run is not confirmed'() {
+    const view = copy(VIEW)
+    view.years.push({ ...copy(view.years[0]), key: '2024', label: '2024–25' })
+    view.years[0].cells.AUTO.suspect = true
+    view.years[1].cells.AUTO.suspect = false
+    const s = open(view)
+    assert.equal(s.all('.history tbody .wrong').length, 1)
+    assert.match(s.all('.history tbody tr')[1].textContent, /not confirmed/)
+    assert.match(s.one('.history thead').textContent, /AutoDoes not agree/)
+    assert.equal(s.one('.history .final'), null, 'no double rule under a total that holds an open mismatch')
+    s.api.update({ view: corrected() })
+    assert.ok(s.one('.history .final'))
+  },
+  'a term still running shows its premium and no ratio'() {
+    const view = copy(VIEW)
+    Object.assign(view.years[0].cells.WC, { premium: '5000.00', loss_ratio: '30.0', in_force: true, months: 11 })
+    const s = open(view)
+    assert.doesNotMatch(s.one('.history tbody').textContent, /30.0%/)
+    assert.match(s.one('.history tbody').textContent, /In force, 11 months/)
+  },
+  'a claims group adds to its cell in the loss history, and says when an amount is missing'() {
+    const s = open()
+    s.button('Claims').click()
+    const group = (name) => s.all('.claims .group').find((el) => el.textContent.startsWith(name))
+    assert.match(group('Auto 2025').textContent, /2 claims.*68,500.00$/)
+    assert.equal(s.all('.claims thead th').some((el) => el.textContent === 'Recovered'), false, 'no column for what nobody printed')
+    assert.match(group('Workers’ comp 2025').textContent, /0.001 not printed.*1,500.00$/)
+  },
+  'the message can be edited, and ticking an item then only touches its own line'() {
+    const s = open()
+    s.button('Broker request').click()
+    s.type(s.one('.message'), VIEW.request_message.replace('Hello', 'Hi Dana'))
+    s.one('.message').blur()
+    const tickBox = (i, on) => { const box = s.all('.ask input')[i]; box.checked = on; box.dispatchEvent(new s.window.Event('change', { bubbles: true })) }
+    tickBox(0, false)
+    assert.equal(s.one('.message').value, 'Hi Dana,\n\n1. WC 2024: a newer run.\n\nThank you.')
+    s.api.update({ view: corrected() })
+    assert.match(s.one('.message').value, /^Hi Dana/, 'a refresh does not lose the edit')
+    s.type(s.one('.subject input'), 'Two things')
+    s.window.URL.createObjectURL = () => 'blob:x'
+    s.button('Export').click()
+    s.all('.menu-item').at(-1).click()
+    const event = s.sent.at(-1)
+    assert.deepEqual([event.kind, event.exclude, event.message, event.subject], ['request', ['r1'], s.one('.message').value, 'Two things'])
+    tickBox(0, true)
+    assert.equal(s.one('.message').value, 'Hi Dana,\n\n1. WC 2024: a newer run.\n2. GL 2025: please send a run.\n\nThank you.')
+    s.button('Undo my changes').click()
+    assert.equal(s.one('.message').value, VIEW.request_message)
+  },
+  async 'a copy the browser refuses is said, with the message selected'() {
+    const s = open()
+    s.button('Broker request').click()
+    s.button('Copy message').click()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.match(s.one('.alert').textContent, /did not allow the copy.*Ctrl\+C/)
+    assert.equal(s.active(), s.one('.message'))
+    assert.equal(s.one('.message').selectionEnd, VIEW.request_message.length)
+    assert.equal(s.button('Copied'), undefined)
+    Object.defineProperty(s.window.navigator, 'clipboard', { value: { writeText: async (text) => { s.copied = text } }, configurable: true })
+    s.button('Copy message').click()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(s.copied, VIEW.request_message)
+    assert.ok(s.button('Copied'))
+  },
+  'the broker request shows the page behind an item, or none, and gives the desk back'() {
+    const view = copy(VIEW)
+    view.attention.push({ id: 's', kind: 'stale', level: 'ask', title: 'WC is old', detail: '', document_id: 'wc', claim_row_id: null, page: null, request_id: 'r2' })
+    const s = open(view)
+    s.button('Broker request').click()
+    assert.deepEqual([s.sent.at(-1).document_id, s.sent.at(-1).page], ['wc', 1])
+    s.button('GL 2025').click()
+    assert.match(s.one('.caption').textContent, /in none of the files/)
+    assert.equal(s.one('.sheet'), null)
+    s.api.update({ evidence: { document_id: 'wc', row_id: null, field: null, page: 1, pages: 2, image: PIXEL, box: null, cell_box: null, note: '', printed_text: null } })
+    assert.equal(s.one('.sheet'), null, 'a late page does not appear under an item that has none')
+    s.button('Loss history').click()
+    assert.match(s.one('.file').textContent, /auto.pdf/)
+  },
+  'the as-of date reads in words and is changed in a date box'() {
+    const s = open()
+    assert.match(s.one('.settings').textContent, /As of Dec 14, 2026/)
+    s.button('Dec 14').click()
+    const box = s.active()
+    assert.equal(box.type, 'date')
+    box.value = '2026-11-30'
+    s.key(box, 'Enter')
+    assert.deepEqual([s.sent.at(-1).type, s.sent.at(-1).as_of], ['settings', '2026-11-30'])
+    assert.equal(s.one('.settings input[type=date]'), null)
+  },
+  'rule numbers stay inside the checks'() {
+    const view = copy(VIEW)
+    view.attention[0].findings = [{ document_id: 'auto', rule: 'R-04', message: 'Off by 50,000.00.' }, { document_id: 'auto', rule: 'R-01', message: 'Paid and reserve do not add up.' }]
+    const s = open(view)
+    assert.doesNotMatch(s.one('.questions').textContent, /R-0/)
+    s.button('All two checks').click()
+    assert.match(s.one('.questions').textContent, /R-04.*R-01/)
+  },
+  'the close-up ends between words, and starts and stops between rows'() {
+    // A page of 200 x 100: a claim number, a date, a status that is out of reach, and an amount, on three rows.
+    const width = 200, height = 100, dark = new Uint8Array(width * height)
+    const block = (x0, x1, y0, y1) => { for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) dark[y * width + x] = 1 }
+    for (const y of [36, 43, 50, 60]) { block(10, 30, y, y + 4); block(36, 50, y, y + 4); block(56, 120, y, y + 4); block(130, 150, y, y + 4); block(170, 190, y, y + 4) }
+    const inside = (at, [from, to]) => at > from + 0.0001 && at < to - 0.0001
+    const { y, ht, left, right } = closeUp({ width, height, dark }, [0.05, 0.495, 0.95, 0.545], [0.8, 0.49, 0.95, 0.55], 2)
+    const words = [[10, 30], [36, 50], [56, 120], [130, 150], [170, 190]].map(([a, b]) => [a / width, b / width])
+    for (const edge of [left.x + left.w, right.x]) assert.ok(!words.some((found) => inside(edge, found)), `a word is cut at ${edge}`)
+    assert.ok(left.x + left.w > 0.15 && right.x > 0.75 && right.x < 0.85)
+    for (const edge of [y, y + ht]) assert.ok(![36, 43, 50, 60].some((row) => inside(edge, [row / 100, (row + 4) / 100])), `a row is cut at ${edge}`)
+    assert.ok(y < 0.43 && y + ht < 0.6, 'rows above are in it, the one below is not')
   },
   async 'intake sends files as base64, refuses what it cannot read, and says what it is reading'() {
     const { window } = new JSDOM('<body><div id="r"></div></body>')
     const root = window.document.getElementById('r')
     const sent = []
     const api = mountIntake(root, { recent: [], sample_available: true }, (event) => sent.push(event))
-    const drop = (files) => { const event = new window.Event('drop', { bubbles: true, cancelable: true }); event.dataTransfer = { files }; root.querySelector('.landing').dispatchEvent(event) }
+    assert.equal(root.querySelectorAll('.letter li').length, 7, 'the sample email shows what it holds')
+    const drop = (files) => { const event = new window.Event('drop', { bubbles: true, cancelable: true }); event.dataTransfer = { files }; root.querySelector('.intake').dispatchEvent(event) }
     const file = (name) => ({ name, arrayBuffer: async () => new TextEncoder().encode('hi').buffer })
     drop([file('notes.docx')])
     assert.match(root.querySelector('.alert').textContent, /notes.docx cannot be read/)

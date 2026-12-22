@@ -21,13 +21,13 @@ the reason beside it, never a smaller number.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Iterable, Mapping, Sequence
 
 from core.account import DISTINCT, AccountRollup, Appearance, ClaimHistory, Source, same_claim
-from core.schema import ClaimStatus, DocumentStatus
+from core.schema import AlaeTreatment, Claim, ClaimStatus, DeductibleBasis, DocumentStatus
 
 DEFAULT_LOOKBACK_YEARS = 5
 DEFAULT_MAX_AGE_DAYS = 90
@@ -101,6 +101,12 @@ def loss_ratio(incurred: Decimal | None, premium: Decimal | None) -> Decimal | N
     if incurred is None or premium is None or premium <= 0:
         return None
     return (incurred / premium * 100).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+
+
+def _whole_months(start: date, end: date) -> int:
+    """Whole months from ``start`` through the end of the day ``end``."""
+    end += timedelta(days=1)
+    return max(0, (end.year - start.year) * 12 + end.month - start.month - (end.day < start.day))
 
 
 def _shift(value: date, year: int) -> date:
@@ -185,6 +191,21 @@ class HistoryClaim:
         return self.claim.currency
 
     @property
+    def changed(self) -> tuple[str, ...]:
+        """Fields a person typed that no longer hold what was read.
+
+        A value typed and then put back is in the review log, not here.
+        """
+        def differs(name: str) -> bool:
+            read, now = self.claim.original_values.get(name) or "", getattr(self.claim, name, None)
+            if isinstance(now, Decimal):
+                return not read or Decimal(read) != now
+            now = getattr(now, "value", now)
+            return read != ("" if now is None else str(now))
+
+        return tuple(name for name in self.claim.edited_fields if differs(name))
+
+    @property
     def development(self) -> Decimal | None:
         """Movement in incurred between two dated valuations.
 
@@ -219,11 +240,21 @@ class TermRow:
     claims: tuple[HistoryClaim, ...]
     totals: Totals
     premium: Decimal | None
+    #: In force on the date the history is as of; and over by then.
+    in_force: bool
+    expired: bool
     notes: tuple[str, ...]
 
     @property
     def policy_year(self) -> int:
         return self.start.year
+
+    @property
+    def months(self) -> int | None:
+        """Whole months of the term the valuation covers, never more than the term."""
+        if self.valued_at is None:
+            return None
+        return min(_whole_months(self.start, self.valued_at), _whole_months(self.start, self.end))
 
     @property
     def valued_at(self) -> date | None:
@@ -273,6 +304,22 @@ class YearRow:
 
 
 @dataclass(frozen=True)
+class LineTotal:
+    """Every claim of a line (or the account), and the one ratio that is fair.
+
+    ``totals`` counts every claim. ``premium``, ``incurred`` and ``loss_ratio``
+    are the expired terms holding both halves, and exactly those terms.
+    """
+
+    totals: Totals
+    premium: Decimal | None
+    incurred: Decimal | None
+    loss_ratio: Decimal | None
+    #: What the ratio leaves out, and whether what is in it is settled.
+    note: str
+
+
+@dataclass(frozen=True)
 class Gap:
     """A stretch between two stated terms of a line that no run covers."""
 
@@ -286,7 +333,7 @@ class BrokerRequest:
     """One line of what to ask the broker for."""
 
     id: str
-    kind: str  # missing | stale | dropped | unread
+    kind: str  # missing | stale | dropped | basis | unread
     text: str
     carrier: str | None = None
     line: str | None = None
@@ -309,16 +356,18 @@ class LossHistory:
     years: tuple[YearRow, ...]
     terms: tuple[TermRow, ...]
     claims: tuple[HistoryClaim, ...]
-    totals: Totals
-    premium: Decimal | None
-    loss_ratio: Decimal | None
-    loss_ratio_note: str
+    line_totals: Mapping[str, LineTotal]
+    account_total: LineTotal
     years_required: int
     years_complete: int
     gaps: tuple[Gap, ...]
     requests: tuple[BrokerRequest, ...]
     #: Premiums typed for a term the account no longer holds.
     unused_premiums: tuple[str, ...] = ()
+
+    @property
+    def totals(self) -> Totals:
+        return self.account_total.totals
 
     @property
     def dropped(self) -> tuple[HistoryClaim, ...]:
@@ -356,6 +405,7 @@ def total_claims(claims: Iterable[HistoryClaim], currencies: Mapping[int, str]) 
         if blocked or absent:
             sums[name] = None
             why[name] = f"Not totalled: {blocked}." if blocked else (
+                "Recovery is not printed." if name == "recovery" and absent == len(claims) else
                 f"Not totalled: {_plural(absent, 'claim')} of {len(claims)} "
                 f"{'has' if absent == 1 else 'have'} no {name} amount.")
         else:
@@ -372,18 +422,63 @@ def total_claims(claims: Iterable[HistoryClaim], currencies: Mapping[int, str]) 
     )
 
 
-def _ratio_over(terms: Sequence[TermRow]) -> tuple[Decimal | None, Decimal | None, int, int]:
-    """Premium, ratio, terms the ratio covers, and how many of those need review.
+def _ratio_over(terms: Sequence[TermRow], totals: Totals | None) -> tuple[Decimal | None, Decimal | None]:
+    """Premium typed for these terms, and their ratio when every one has both halves.
 
-    The premium is everything typed; the ratio covers only terms with both
-    halves, so a term with no premium never flatters it or drags it down.
+    Set against part of the premium, or part of the losses, it would be the
+    ratio of nothing in particular. ``totals`` are those terms' own, so a sum
+    withheld for its currency gives no ratio either.
     """
     typed = [t.premium for t in terms if t.premium is not None]
-    both = [t for t in terms if t.loss_ratio is not None]
-    ratio = loss_ratio(sum((t.totals.incurred for t in both), Decimal("0")),
-                       sum((t.premium for t in both), Decimal("0"))) if both else None
-    return (sum(typed, Decimal("0")) if typed else None, ratio, len(both),
-            sum(1 for t in both if t.state == REVIEW))
+    premium = sum(typed, Decimal("0")) if typed else None
+    if totals is None or any(t.loss_ratio is None for t in terms):
+        return premium, None
+    return premium, loss_ratio(totals.incurred, premium)
+
+
+def _line_total(terms: Sequence[TermRow], claims: Sequence[HistoryClaim],
+                currencies: Mapping[int, str], years: Sequence[YearRow],
+                lines: Sequence[str]) -> LineTotal:
+    """The totals row for some lines: all their claims, and the expired ratio."""
+    used = [t for t in terms if t.expired and t.loss_ratio is not None]
+    incurred = (total_claims([c for t in used for c in t.claims], currencies).incurred
+                if used else None)
+    premium = sum((t.premium for t in used), Decimal("0")) if incurred is not None else None
+
+    def each(says: str, years_by_line: Mapping[str, Iterable[int]]) -> list[str]:
+        named = [f"{LINE_SHORT[line]} {year_spans(found)}"
+                 for line in lines if (found := set(years_by_line.get(line, ())))]
+        return [f"{listed(named)} {says}."] if named else []
+
+    def of(held: Iterable[TermRow]) -> dict[str, list[int]]:
+        found: dict[str, list[int]] = {}
+        for term in held:
+            found.setdefault(term.line, []).append(term.policy_year)
+        return found
+
+    def cells(state: str) -> dict[str, list[int]]:
+        return {line: [y.year for y in years if y.year is not None
+                       and y.cells[line].state == state and not y.cells[line].terms]
+                for line in lines}
+
+    left = [t for t in terms if t.expired and t.loss_ratio is None]
+    notes = each("not in the file", cells(MISSING))
+    notes += each("not confirmed: a run prints no policy term", cells(REVIEW))
+    notes += each("without a premium", of(t for t in left if not t.premium))
+    notes += each("without an incurred total", of(t for t in left if t.premium))
+    for held, says in (([t for t in terms if t.in_force], "still in force"),
+                       ([t for t in terms if not t.in_force and not t.expired], "not started")):
+        if held:
+            found = {t.policy_year for t in held}
+            notes.append(f"{year_spans(found)} term{'' if len(held) == 1 else 's'} {says}.")
+    if used and incurred is None:
+        notes.insert(0, "No loss ratio: the terms are in more than one currency.")
+    strays = sum(1 for c in claims if c.stray)
+    if strays:
+        notes.append(f"{_plural(strays, 'claim')} not in any one stated term.")
+    notes += each("still under review", of(t for t in used if t.state == REVIEW))
+    return LineTotal(totals=total_claims(claims, currencies), premium=premium, incurred=incurred,
+                     loss_ratio=loss_ratio(incurred, premium), note=" ".join(notes))
 
 
 # --------------------------------------------------------------------------
@@ -619,17 +714,23 @@ def _finish_term(term: _Term, request: HistoryRequest, currencies: Mapping[int, 
         notes.append("The premium entered is zero, so there is no loss ratio.")
     elif review and loss_ratio(totals.incurred, premium) is not None:
         notes.append("The loss ratio uses figures still under review.")
+    in_force = term.start <= request.as_of < term.end
     named = [s for s in reversed(term.sources) if s.carrier]
     policies = [s for s in reversed(term.sources) if s.policy_number]
-    return TermRow(
+    row = TermRow(
         key=term.key, line=term.line, start=term.start, end=term.end,
         carrier=named[0].carrier if named else None,
         policy=policies[0].policy_number if policies else None,
         source=source, sources=tuple(term.sources),
         state=REVIEW if review else STALE if stale else CURRENT,
         age_days=age, stale=stale, claims=tuple(term.claims), totals=totals,
-        premium=premium, notes=tuple(notes),
+        premium=premium, in_force=in_force, expired=term.end <= request.as_of,
+        notes=tuple(notes),
     )
+    if not in_force or row.months is None or row.loss_ratio is None:
+        return row
+    return replace(row, notes=(*notes, f"The loss ratio sets {_plural(row.months, 'month')} of "
+                                       f"losses against the full term's premium."))
 
 
 # --------------------------------------------------------------------------
@@ -688,15 +789,16 @@ def _line_gaps(terms: Sequence[_Term]) -> list[Gap]:
 
 def _cell(line: str, terms: Sequence[TermRow], currencies: Mapping[int, str]) -> Cell:
     claims = tuple(c for term in terms for c in term.claims)
-    premium, ratio, covered, _ = _ratio_over(terms)
+    totals = total_claims(claims, currencies)
+    premium, ratio = _ratio_over(terms, totals)
     notes = list(dict.fromkeys(note for term in terms for note in term.notes))
     if len(terms) > 1:
         notes.insert(0, f"{len(terms)} terms start in this year.")
-        if premium is not None and covered < len(terms):
-            notes.append(f"The loss ratio covers {covered} of {len(terms)} terms.")
+        if premium is not None and ratio is None:
+            notes.append("No loss ratio: not every term has a premium and an incurred total.")
     return Cell(
         line=line, state=next(s for s in _WORST if any(t.state == s for t in terms)),
-        terms=tuple(terms), claims=claims, totals=total_claims(claims, currencies),
+        terms=tuple(terms), claims=claims, totals=totals,
         premium=premium, loss_ratio=ratio, notes=tuple(notes),
     )
 
@@ -812,14 +914,12 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
         spans = [(t.start, t.end) for t in mine] or [
             span for line in lines if (span := _expected_span(stated[line], number))]
         within = tuple(c for t in mine for c in t.claims)
-        premium, ratio, covered, _ = _ratio_over(mine)
         totals = total_claims(within, currencies) if mine else None
+        premium, ratio = _ratio_over(mine, totals)
         notes = []
         silent = [LINE_SHORT[line] for line, cell in cells.items() if cell.state == MISSING]
         if silent:
             notes.append(f"Leaves out {listed(silent)}: not in the file.")
-        if premium is not None and covered < len(mine):
-            notes.append(f"The loss ratio covers {covered} of {len(mine)} terms.")
         notes += [totals.why["incurred"]] if totals and "incurred" in totals.why else []
         years.append(YearRow(
             key=str(number),
@@ -850,36 +950,23 @@ def build_loss_history(account: AccountRollup, request: HistoryRequest) -> LossH
             notes=(why,),
         ))
 
-    premium, ratio, covered, unsettled = _ratio_over(terms)
+    line_totals = {line: _line_total(
+        [t for t in terms if t.line == line], [c for c in claims if c.line == line],
+        currencies, years, [line]) for line in lines}
     keys = {term.key for term in terms}
     return LossHistory(
         name=account.name, request=request, lines=lines, years=tuple(years),
-        terms=tuple(terms), claims=tuple(claims), totals=total_claims(claims, currencies),
-        premium=premium, loss_ratio=ratio,
-        loss_ratio_note=_ratio_note(terms, covered, unsettled, claims),
+        terms=tuple(terms), claims=tuple(claims), line_totals=line_totals,
+        account_total=_line_total(terms, claims, currencies, years, lines),
         years_required=sum(1 for year in years if year.required),
         years_complete=sum(1 for year in years if year.complete),
         gaps=tuple(gaps),
         requests=tuple(_requests(request, lines, asked, missing, gaps, termless, terms,
-                                 claims, years)),
+                                 claims, years, account.sources)),
         unused_premiums=tuple(sorted(
             key for key, value in request.premiums.items()
             if value is not None and key not in keys)),
     )
-
-
-def _ratio_note(terms: Sequence[TermRow], covered: int, unsettled: int,
-                claims: Sequence[HistoryClaim]) -> str:
-    if not covered:
-        return ("Enter a premium to see a loss ratio." if terms
-                else "No run states a policy term, so there is nothing to set a premium against.")
-    note = f"The loss ratio covers {covered} of {_plural(len(terms), 'term')}."
-    if unsettled:
-        note += f" {unsettled} of them still {'needs' if unsettled == 1 else 'need'} review."
-    strays = sum(1 for c in claims if c.stray)
-    if strays:
-        note += f" Leaves out {_plural(strays, 'claim')} not in any one stated term."
-    return note
 
 
 # --------------------------------------------------------------------------
@@ -899,7 +986,8 @@ def _who(line: str, carrier: str | None = None, policy: str | None = None) -> st
 def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str, range],
               missing: Mapping[str, list[int]], gaps: Sequence[Gap],
               termless: Mapping[str, list[Source]], terms: Sequence[TermRow],
-              claims: Sequence[HistoryClaim], years: Sequence[YearRow]) -> list[BrokerRequest]:
+              claims: Sequence[HistoryClaim], years: Sequence[YearRow],
+              sources: Sequence[Source]) -> list[BrokerRequest]:
     labels = {year.year: year.label for year in years if year.year is not None}
     found: list[BrokerRequest] = []
     for line in lines:
@@ -933,7 +1021,9 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
     for term in terms:
         if term.policy_year in asked.get(term.line, ()) and (term.stale or term.valued_at is None):
             aged.setdefault((term.source.document_id, term.source.run_id, term.line), []).append(term)
-    for (document_id, run_id, line), held in aged.items():
+    # The run with claims still open is the one whose figures have moved most.
+    for (document_id, run_id, line), held in sorted(
+            aged.items(), key=lambda entry: not any(t.totals.open for t in entry[1])):
         held = sorted(held, key=lambda t: t.start)
         first, source = held[0], held[0].source
         label = year_spans((t.policy_year for t in held), labels.get)
@@ -977,8 +1067,46 @@ def _requests(request: HistoryRequest, lines: Sequence[str], asked: Mapping[str,
                   f"{seen_on} but not on {gone_from}. Please ask the carrier whether "
                   f"{'they were' if many else 'it was'} closed, renumbered or left off."),
         ))
-    rank = {"missing": 0, "stale": 1, "dropped": 2}
+    found += _basis_request(sources)
+    rank = {"missing": 0, "stale": 1, "dropped": 2, "basis": 3}
     return sorted(found, key=lambda r: rank[r.kind])
+
+
+def stated_basis(claims: Iterable[Claim]) -> tuple[AlaeTreatment, DeductibleBasis]:
+    """What a run's claims all say about expense and the deductible.
+
+    UNKNOWN unless every one says the same thing: half a run stating it is a
+    run that does not.
+    """
+    claims = list(claims)
+    alae = {c.alae_treatment for c in claims}
+    deductible = {c.deductible_basis for c in claims}
+    return (alae.pop() if len(alae) == 1 else AlaeTreatment.UNKNOWN,
+            deductible.pop() if len(deductible) == 1 else DeductibleBasis.UNKNOWN)
+
+
+def _basis_request(sources: Sequence[Source]) -> list[BrokerRequest]:
+    """One question for the account, naming the carriers whose runs do not say."""
+    alae: dict[str, None] = {}
+    deductible: dict[str, None] = {}
+    for source in sources:
+        who = " ".join((source.carrier or source.source_filename).split())
+        says_alae, says_deductible = stated_basis(source.claims)
+        if says_alae is AlaeTreatment.UNKNOWN:
+            alae[who] = None
+        if says_deductible is DeductibleBasis.UNKNOWN:
+            deductible[who] = None
+    expense = "the amounts include allocated loss adjustment expense (ALAE)"
+    asks = ([(alae, f"{expense}, and whether they are gross or net of the deductible")]
+            if list(alae) == list(deductible) else
+            [(alae, expense), (deductible, "the amounts are gross or net of the deductible")])
+    said = [f"{listed(list(who))}: please confirm whether {what}." for who, what in asks if who]
+    if not said:
+        return []
+    named = {" ".join(s.carrier.split()) for s in sources if s.carrier}
+    return [BrokerRequest(
+        id="basis", kind="basis", text=" ".join(said),
+        carrier=", ".join(who for who in {**alae, **deductible} if who in named) or None)]
 
 
 def request_message(insured: str | None, requests: Sequence[BrokerRequest]) -> str:

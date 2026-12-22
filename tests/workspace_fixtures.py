@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+from core.eml_intake import REASON_UNSUPPORTED
 from core.loss_history import HistoryRequest, term_key
 from core.reconcile import reconcile
 from core.schema import (
@@ -129,14 +130,14 @@ AUTO_CLAIMS = (
     ("BA-250721-01", (2025, 7, 21), 1, 2210, 3500, 0, "Corinne Baptiste", "Lane change contact with motorcycle", 4),
     ("BA-251014-01", (2025, 10, 14), 2, 1480, 0, 0, "Yardley Foods", "Spilled load, two cars damaged", 4),
     ("BA-260226-01", (2026, 2, 26), 1, 3895.4, 0, 0, "Tobin Marsh", "Rear-ended at a red light", 4),
-    ("BA-260811-01", (2026, 8, 11), 0, 1150, 7250, 0, "Ines Fairweather", "Water truck struck cyclist, minor injury", 4),
+    ("BA-260811-01", (2026, 8, 11), 0, 6500, 40000, 0, "Ines Fairweather", "Water truck struck cyclist, broken collarbone", 4),
 )
 GL_OLD_CLAIMS = (
     ("OGL-22-311", (2022, 3, 29), 9, 2650, 0, 0, "Harbor Row HOA", "Tack coat overspray on parked vehicles"),
     ("OGL-22-347", (2022, 7, 12), 14, 14200, 0, 0, "Delphine Orr", "Trip on temporary asphalt ramp"),
     ("OGL-22-402", (2022, 10, 4), 3, 5875.5, 0, 0, "Cobble Lane Dental", "Severed irrigation line, flooded entry"),
-    ("OGL-24-118", (2024, 4, 2), 6, 8940, 0, 0, "Bay Utilities District", "Cut communications conduit while milling"),
-    ("OGL-24-156", (2024, 6, 25), 21, 3300, 0, 0, "Marguerite Sole", "Dust damage to pool and patio"),
+    ("OGL-24-118", (2024, 4, 2), 6, 31400, 0, 0, "Bay Utilities District", "Cut communications conduit while milling"),
+    ("OGL-24-156", (2024, 6, 25), 21, 0, 0, 0, "Marguerite Sole", "Dust damage to pool and patio"),
     ("OGL-24-203", (2024, 9, 17), 2, 6420, 11500, 0, "Ephraim Stroud", "Fell at unmarked grade change"),
 )
 GL_2025_CLAIMS = (
@@ -147,7 +148,7 @@ GL_2025_CLAIMS = (
 )
 GL_2026_CLAIMS = (
     ("FC-26-0047", (2026, 3, 18), 4, 3140, 0, 0, "Kestrel Court HOA", "Mailbox cluster struck by grader"),
-    ("FC-26-0102", (2026, 6, 9), 11, 850, 6000, 0, "Imogen Farrow", "Wheel damage at raised manhole"),
+    ("FC-26-0102", (2026, 6, 9), 11, 850, 9500, 0, "Imogen Farrow", "Wheel damage at raised manhole"),
     ("FC-26-0139", (2026, 9, 22), 1, 0, 2500, 0, "Northmoor School", "Fence damaged by excavator swing"),
 )
 #: The prior valuation of GL 2025: one claim since grown, one since gone.
@@ -180,14 +181,23 @@ def _read(rows, *, scanned: int | None = None, per_page: int = 12) -> list[Claim
     return claims
 
 
+def correct(claim: Claim, field: str, value: Decimal) -> None:
+    """What ``pipeline.apply_edits`` leaves on a claim after a person fixes one amount."""
+    claim.original_values = {**claim.original_values, field: str(getattr(claim, field))}
+    claim.edited_fields = [*claim.edited_fields, field]
+    claim.read_method, claim.source_method = claim.source_method, SourceMethod.MANUAL
+    setattr(claim, field, value)
+
+
 def scenario_documents(*, corrected: bool = False) -> list[LossRunDocument]:
-    """The five loss runs. ``corrected`` is the account after the cell is fixed."""
+    """The five loss runs. ``corrected`` is the account after a person fixes the cell."""
     auto_claims = _read(AUTO_CLAIMS, scanned=3)
     truth = {field: sum((getattr(c, field) for c in auto_claims), Decimal(0)) for field in MONEY}
-    if not corrected:
-        misread = next(c for c in auto_claims if c.claim_number == MISREAD)
-        misread.incurred_total = Decimal("68400.00")
-        misread.raw_cells["incurred_total"] = "68,400.00"
+    misread = next(c for c in auto_claims if c.claim_number == MISREAD)
+    misread.incurred_total = Decimal("68400.00")
+    misread.raw_cells["incurred_total"] = "68,400.00"
+    if corrected:
+        correct(misread, "incurred_total", Decimal("18400.00"))
     five = [year(y) for y in range(2022, 2027)]
     return [
         document("Quillhaven WC loss run 2022-2026.pdf", _read(WC_CLAIMS), document_id="doc-wc",
@@ -235,7 +245,7 @@ def scenario(*, corrected: bool = False, aside: bool = False):
         attachment_id="att-7", position=7, display_filename="Schedule of values 2027.xlsx",
         declared_mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         size_bytes=23118, sha256="0" * 64, outcome=IntakeOutcome.REJECTED,
-        reason="LossLift reads loss runs in PDF only; this file type is not supported.",
+        reason=REASON_UNSUPPORTED,
         set_aside=aside))
     return submission, found
 
@@ -249,6 +259,11 @@ def scenario_premiums() -> dict[str, Decimal]:
     }
     return {term_key(line, *year(y)): Decimal(f"{value}.00")
             for line, by_year in amounts.items() for y, value in by_year.items()}
+
+
+#: How the sample is labelled wherever it is loaded.
+SAMPLE = {"account_label": "sample",
+          "sample_note": "Synthetic sample. One figure on a scanned page is planted wrong."}
 
 
 def scenario_request(**settings) -> HistoryRequest:

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import io
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 from openpyxl import load_workbook
 
 from core.history_export import (
-    SHEETS, application_to_bytes, export_name, history_to_bytes, request_text,
+    SHEETS, application_to_bytes, export_name, history_to_bytes, request_text, summary_table,
 )
 from core.workspace import build_view
 from tests.workspace_fixtures import (
@@ -53,18 +53,44 @@ def test_sheets_and_print_setup():
 def test_the_loss_history_adds_up_to_the_view():
     view, _, workbook = made()
     rows = table(workbook["Loss history"])
-    lines = [r for r in rows if r["Line"] != "All lines"]
-    years = [r for r in rows if r["Line"] == "All lines" and r["Policy year"] != "All years"]
-    total = rows[-1]
+    whole = {(r["Policy year"], r["Line"]): r for r in rows}
+    foot = ("All years", "Expired terms")
+    lines = [r for r in rows if r["Line"] != "All lines" and r["Policy year"] not in foot]
+    years = [r for r in rows if r["Line"] == "All lines" and r["Policy year"] not in foot]
+    total = whole["All years", "All lines"]
     assert amount(total["Incurred"]) == Decimal(view["metrics"]["incurred"])
     for name in ("Claims", "Paid", "Incurred"):
         assert amount(sum(r[name] or 0 for r in lines)) == amount(total[name])
         assert amount(sum(r[name] or 0 for r in years)) == amount(total[name])
+    for line in ("GL", "Auto", "WC"):
+        assert amount(whole["All years", line]["Incurred"]) == amount(
+            sum(r["Incurred"] or 0 for r in lines if r["Line"] == line))
     gone = next(r for r in lines if r["State"] == "Not in the file")
     assert gone["Policy year"] == "2023–24" and gone["Incurred"] is None and gone["Claims"] is None
-    assert {r["State"] for r in lines} == {"Current", "Needs review", "Too old (167 days)",
-                                           "Not in the file"}
-    assert total["Loss ratio"] == pytest.approx(0.672)
+    assert {r["State"] for r in lines} == {
+        "Current", "Needs review", "Too old (167 days)", "Not in the file", "In force, 11 months",
+        "Needs review, in force, 11 months"}
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"corrected": True}])
+def test_every_printed_ratio_can_be_worked_from_the_figures_beside_it(kwargs):
+    def ratio(incurred, premium):
+        return (incurred / premium * 100).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+
+    view, _, workbook = made(**kwargs)
+    rows = table(workbook["Loss history"])
+    printed = [r for r in rows if r["Loss ratio"] is not None]
+    assert len(printed) == 13 + 4  # every term with a premium, then each line and the account
+    for r in printed:
+        assert ratio(amount(r["Incurred"]), amount(r["Premium"])) == Decimal(
+            str(r["Loss ratio"])) * 100
+    # A premium is never set beside an incurred it was not divided into.
+    assert not [r for r in rows if r["Premium"] is not None and r["Loss ratio"] is None]
+    # The one-page summary prints whole dollars; the ratios still come out.
+    _, incurred, premium, ratios = summary_table(view)
+    assert len(ratios) == 1 + len(view["lines"]) + 1
+    for i, p, said in zip(incurred[1:], premium[1:], ratios[1:]):
+        assert f"{ratio(Decimal(i.replace(',', '')), Decimal(p.replace(',', '')))}%" == said
 
 
 def test_the_application_table_matches_the_claims_one_to_one_with_pages():
@@ -154,8 +180,22 @@ def test_open_items_keep_every_finding_and_sources_every_attachment():
     assert all(len(r["SHA-256"]) == 64 for r in sources)
 
 
+def test_the_broker_request_leaves_out_what_was_unticked_and_keeps_what_was_edited():
+    view, found, _ = made()
+    ids = [r["id"] for r in view["requests"]]
+    assert request_text(view, found) == view["request_message"]
+    fewer = request_text(view, found, exclude=[ids[0], ids[-1]])
+    assert INSURED in fewer and "2023–24" not in fewer and "ALAE" not in fewer
+    assert [line[:2] for line in fewer.split("\n") if line[:1].isdigit()] == ["1.", "2."]
+    assert request_text(view, found, exclude=ids) == ""
+    edited = f"Hi Dana,\n\nOne thing for {INSURED}."
+    assert request_text(view, found, exclude=ids, message=edited) == edited
+    assert request_text(view, found, message=edited, subject="Loss runs") == f"Subject: Loss runs\n\n{edited}"
+    assert INSURED not in request_text(view, found, message=edited, redact=True)
+
+
 def test_file_names_say_nothing_about_the_account():
     view = made()[0]
     assert {export_name(kind, view) for kind in ("workbook", "summary", "acord", "request")} == {
         "losslift-loss-history-2026-12-14.xlsx", "losslift-account-summary-2026-12-14.pdf",
-        "losslift-application-losses-2026-12-14.xlsx", "losslift-broker-request-2026-12-14.txt"}
+        "losslift-loss-history-for-application-2026-12-14.xlsx", "losslift-broker-request-2026-12-14.txt"}
