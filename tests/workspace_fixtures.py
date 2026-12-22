@@ -32,7 +32,7 @@ from core.schema import (
 )
 from core.submission import Attachment, IntakeOutcome, ProcessingState, Submission
 
-INSURED = "Tidewater Grading & Paving LLC"
+INSURED = "Marlowick Grading & Paving LLC"
 AS_OF = date(2026, 12, 14)
 MONEY = ("paid_total", "reserve_total", "recovery_total", "incurred_total")
 
@@ -117,26 +117,26 @@ WC_CLAIMS = (
 )
 AUTO_CLAIMS = (
     ("BA-220418-01", (2022, 4, 18), 2, 3480, 0, 0, "Lorna Tisdale", "Dump truck backed into parked car", 1),
-    ("BA-220907-01", (2022, 9, 7), 1, 6125.9, 0, 1200, "Coyle Produce", "Sideswipe merging on interstate", 1),
-    ("BA-221130-01", (2022, 11, 30), 0, 890, 0, 0, None, "Tailgate chain cracked windshield", 1),
+    ("BA-220907-01", (2022, 9, 7), 1, 6125.9, 0, 1200, "Velmora Produce", "Sideswipe merging on interstate", 1),
+    ("BA-221130-01", (2022, 11, 30), 0, 890, 0, 0, "Rhea Penhallow", "Tailgate chain cracked windshield", 1),
     ("BA-230314-01", (2023, 3, 14), 3, 11240, 0, 0, "Wendell Aoki", "Rear-ended sedan at work zone taper", 1),
     ("BA-230622-01", (2023, 6, 22), 1, 2075.6, 0, 0, "Hollis Reyna", "Loose aggregate damaged following car", 2),
-    ("BA-231011-01", (2023, 10, 11), 5, 4310, 0, 0, None, "Service truck struck bollard at supplier", 2),
+    ("BA-231011-01", (2023, 10, 11), 5, 4310, 0, 0, "Insured", "Service truck struck bollard at supplier", 2),
     ("BA-240208-01", (2024, 2, 8), 1, 27950, 0, 4000, "Farrah Quist", "Tractor and lowboy jackknifed on ramp", 2),
     ("BA-240530-01", (2024, 5, 30), 2, 1360, 0, 0, "Milo Trent", "Mirror strike on delivery van", 2),
     ("BA-240816-01", (2024, 8, 16), 1, 18400, 0, 0, "Greta Holloway", "Left turn collision hauling to plant", 3),
-    ("BA-241205-01", (2024, 12, 5), 0, 975.25, 0, 0, None, "Backed into guardrail in fog", 3),
+    ("BA-241205-01", (2024, 12, 5), 0, 975.25, 0, 0, "Insured", "Backed into guardrail in fog", 3),
     ("BA-250319-01", (2025, 3, 19), 4, 5640, 0, 0, "Ansel Whitcombe", "Pickup rolled into retaining wall", 3),
     ("BA-250721-01", (2025, 7, 21), 1, 2210, 3500, 0, "Corinne Baptiste", "Lane change contact with motorcycle", 4),
-    ("BA-251014-01", (2025, 10, 14), 2, 1480, 0, 0, "Yardley Foods", "Spilled load, two cars damaged", 4),
+    ("BA-251014-01", (2025, 10, 14), 2, 1480, 0, 0, "Merrowby Foods", "Spilled load, two cars damaged", 4),
     ("BA-260226-01", (2026, 2, 26), 1, 3895.4, 0, 0, "Tobin Marsh", "Rear-ended at a red light", 4),
     ("BA-260811-01", (2026, 8, 11), 0, 6500, 40000, 0, "Ines Fairweather", "Water truck struck cyclist, broken collarbone", 4),
 )
 GL_OLD_CLAIMS = (
-    ("OGL-22-311", (2022, 3, 29), 9, 2650, 0, 0, "Harbor Row HOA", "Tack coat overspray on parked vehicles"),
+    ("OGL-22-311", (2022, 3, 29), 9, 2650, 0, 0, "Larkmere HOA", "Tack coat overspray on parked vehicles"),
     ("OGL-22-347", (2022, 7, 12), 14, 14200, 0, 0, "Delphine Orr", "Trip on temporary asphalt ramp"),
     ("OGL-22-402", (2022, 10, 4), 3, 5875.5, 0, 0, "Cobble Lane Dental", "Severed irrigation line, flooded entry"),
-    ("OGL-24-118", (2024, 4, 2), 6, 31400, 0, 0, "Bay Utilities District", "Cut communications conduit while milling"),
+    ("OGL-24-118", (2024, 4, 2), 6, 31400, 0, 0, "Corrin Valley Utilities", "Cut communications conduit while milling"),
     ("OGL-24-156", (2024, 6, 25), 21, 0, 0, 0, "Marguerite Sole", "Dust damage to pool and patio"),
     ("OGL-24-203", (2024, 9, 17), 2, 6420, 11500, 0, "Ephraim Stroud", "Fell at unmarked grade change"),
 )
@@ -147,9 +147,9 @@ GL_2025_CLAIMS = (
     ("FC-25-0219", (2025, 11, 13), 8, 2760, 3000, 0, "Lucan Pryor", "Trip over traffic cone base"),
 )
 GL_2026_CLAIMS = (
-    ("FC-26-0047", (2026, 3, 18), 4, 3140, 0, 0, "Kestrel Court HOA", "Mailbox cluster struck by grader"),
+    ("FC-26-0047", (2026, 3, 18), 4, 3140, 0, 0, "Wrenhollow HOA", "Mailbox cluster struck by grader"),
     ("FC-26-0102", (2026, 6, 9), 11, 850, 9500, 0, "Imogen Farrow", "Wheel damage at raised manhole"),
-    ("FC-26-0139", (2026, 9, 22), 1, 0, 2500, 0, "Northmoor School", "Fence damaged by excavator swing"),
+    ("FC-26-0139", (2026, 9, 22), 1, 0, 2500, 0, "Tarnwick School", "Fence damaged by excavator swing"),
 )
 #: The prior valuation of GL 2025: one claim since grown, one since gone.
 GL_2025_PRIOR = (
@@ -203,9 +203,9 @@ def scenario_documents(*, corrected: bool = False) -> list[LossRunDocument]:
         document("Quillhaven WC loss run 2022-2026.pdf", _read(WC_CLAIMS), document_id="doc-wc",
                  line=LineOfBusiness.WC, terms=five, valued=date(2026, 11, 30),
                  carrier="Quillhaven Mutual", policy="QWC-7741902", page_count=2),
-        document("Brackwater auto losses.pdf", auto_claims, document_id="doc-auto",
+        document("Dunmarrow auto losses.pdf", auto_claims, document_id="doc-auto",
                  line=LineOfBusiness.AUTO, terms=five, valued=date(2026, 11, 30),
-                 carrier="Brackwater Casualty", policy="BAP-20-55310", totals=truth, page_count=4,
+                 carrier="Dunmarrow Casualty", policy="BAP-20-55310", totals=truth, page_count=4,
                  extraction_method=ExtractionMethod.MIXED, scanned_pages=[3]),
         document("GL loss run - prior carrier.pdf", _read(GL_OLD_CLAIMS), document_id="doc-gl-old",
                  terms=[year(2022), year(2024)], valued=date(2026, 6, 30),
@@ -227,8 +227,8 @@ def scenario(*, corrected: bool = False, aside: bool = False):
     submission = Submission(
         submission_id="sub-sample", uploaded_at=datetime(2026, 12, 14, 15, 2, tzinfo=timezone.utc),
         email_date=datetime(2026, 12, 14, 9, 41, tzinfo=timezone(timedelta(hours=-5))),
-        sender="Dana Whitlock <dana@brokerage.example>",
-        subject="Tidewater Grading & Paving - 1/1/27 renewal submission")
+        sender="Dana Whitlock <dana.whitlock@hallowmere.example>",
+        subject="Marlowick Grading & Paving - 1/1/27 renewal submission")
     for position, (document_id, one) in enumerate(found.items(), start=1):
         submission.attachments.append(Attachment(
             attachment_id=f"att-{position}", position=position,

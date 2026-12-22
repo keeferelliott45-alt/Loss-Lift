@@ -23,7 +23,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from core.account import UNNAMED_ACCOUNT, AccountRollup, build_accounts
 from core.loss_history import (
@@ -1066,14 +1066,17 @@ def _band(result: Any, field: str, page: int) -> tuple[float, float] | None:
 
 def evidence_payload(result: Any, staged_path: str | Path | None, *, row_id: str | None = None,
                      field: str | None = None, total_field: str | None = None,
-                     page: int | None = None) -> dict[str, Any]:
+                     page: int | None = None,
+                     draw: Callable[[str | Path, int], str | None] | None = None,
+                     ) -> dict[str, Any]:
     """The carrier's page behind one figure, with the place marked if it can be proved.
 
     Ask for a claim's row (and one ``field`` of it), for the printed total of a
     column, or for a page. Boxes are fractions of the page as displayed. A box
     is given only after the area was read back and the claim, the cell's text
     or the printed total was found inside it; otherwise it is None and the
-    note says why.
+    note says why. ``draw`` gives the picture of a page as a data URL, for a
+    caller that keeps pages it has already drawn; it never decides a box.
     """
     from core.evidence import (  # imports the PDF library
         Evidence, EvidenceKind, claim_evidence, confirm_region, region_fractions,
@@ -1116,10 +1119,13 @@ def evidence_payload(result: Any, staged_path: str | Path | None, *, row_id: str
                     band=_band(result, name, checked.page) if name else None)
             else:
                 note = checked.note
-        clean = replace(evidence, kind=EvidenceKind.PAGE, bbox=None)
-        data = render_evidence(staged_path, clean)
-        if data is not None:
-            image = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        if draw is not None:
+            image = draw(staged_path, evidence.page)
+        else:
+            clean = replace(evidence, kind=EvidenceKind.PAGE, bbox=None)
+            data = render_evidence(staged_path, clean)
+            if data is not None:
+                image = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
     if image is None:
         box = cell_box = None
         if evidence.page is not None:

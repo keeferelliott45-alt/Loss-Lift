@@ -25,7 +25,7 @@ const documentRow = (id, line, printed, extracted) => ({ id, attachment_id: `a-$
   pages: 2, runs: 1, claims: 2, tie: { field: 'incurred_total', printed, extracted, delta: (extracted - printed).toFixed(2), ties: printed === extracted, page: 2 }, blocking: 0 })
 // Both documents have a row "p1r8": a row id is only unique inside its document.
 const VIEW = {
-  account: { name: 'Tidewater Grading & Paving LLC', status: 'incomplete', sender: 'Dana <dana@brokerage.example>', received: '2026-12-14T09:41:00-05:00', source: 'email' },
+  account: { name: 'Marlowick Grading & Paving LLC', status: 'incomplete', sender: 'Dana <dana@brokerage.example>', received: '2026-12-14T09:41:00-05:00', source: 'email' },
   settings: { as_of: '2026-12-14', lookback_years: 5, max_age_days: 90, large_loss: '25000.00' },
   metrics: { claims: 4, open: 0, incurred: '70000.00', premium: null, loss_ratio: null, years_complete: 0, years_required: 1 },
   lines: ['WC', 'AUTO', 'GL'],

@@ -15,8 +15,12 @@ Submission + ExtractionResults ─ core/account.py ─ core/loss_history.py ─ 
   run, missing terms, premium and loss ratio, the broker request list.
 - `core/workspace.py` — `build_view(...)`: a JSON-ready dict for the screen.
   Money is a string with two decimals, dates are ISO, absent is `null`.
-- `ui/workspace/` — HTML/CSS/JS rendered through one Streamlit component. No
-  business logic: it draws the view and sends events.
+- `ui/workspace/` — HTML/CSS/JS. No business logic: it draws the view and sends
+  events.
+- `ui/session.py`, `ui/reading.py`, `ui/server.py` — one account per process and
+  the local server behind it: `python -m ui [--sample] [--port N] [--no-browser]`.
+  Standard library only, 127.0.0.1 only. `app.py` stays as it is, for single
+  documents and for matching columns.
 
 ## The view
 
@@ -101,6 +105,18 @@ Loss-ratio values are percentages as strings with one decimal (`"42.7"`).
 | `files` | `files: [{name, b64}]` | intake: an email (.eml) or loss runs dropped or chosen |
 | `sample` | | intake: loads the synthetic submission, with its label and note |
 | `close` | | back to intake |
+
+The host page (`ui/workspace/host.js`) adds two of its own: `hello` (what is on
+the desk now) and `progress` (the same, asked while files are read). It also puts
+`account`, the id of the account it is showing, on every event: a page left
+showing one that was closed is told so and given what is open.
+
+Every answer from the server has `screen` (`intake`, `reading` or `account`) and
+`account`. A change is answered with the whole `view`; `evidence` and `export` are
+not. While reading, `busy` is `{message, done, files: [{name, status}]}`. `edit`
+takes amounts, dates of loss and report, the status and the description; an amount
+or date that could be read two ways is refused with a sentence, never guessed.
+`open_document` answers with where the document screens are.
 
 Answers travel beside the view: `evidence: {document_id, row_id, field, page, pages, image (data URL),
 box: [x0,y0,x1,y1] as fractions of the page or null, cell_box or null, note, printed_text, method}`,

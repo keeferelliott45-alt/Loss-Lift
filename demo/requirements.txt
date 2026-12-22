@@ -1,0 +1,10 @@
+# Only what `python -m ui` needs (the account screen). Python 3.11 or newer.
+# Streamlit and the vision client are not here: the document screens (app.py)
+# and reading real scanned pages need the full requirements.txt.
+pymupdf>=1.24
+pdfplumber>=0.11
+pydantic>=2.7
+openpyxl>=3.1
+# Drawn on to make the sample's scanned page. The full set brings both anyway.
+numpy>=1.26
+pillow>=10.0

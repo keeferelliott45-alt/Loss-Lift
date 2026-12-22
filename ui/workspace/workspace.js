@@ -198,11 +198,21 @@ const absent = (text = 'not printed') => h('span', { class: 'absent' }, text)
 
 /** Pixel size of an image held in a data URL, read from its header. */
 function imageSize(url) {
+  if (/^data:image\/jpeg;base64,/.test(url || '')) return jpegSize(url.slice(23, 23 + 8192))
   const found = /^data:image\/png;base64,(.{44})/.exec(url || '')
   if (!found) return null
   const bytes = atob(found[1])
   const at = (i) => ((bytes.charCodeAt(i) << 24) | (bytes.charCodeAt(i + 1) << 16) | (bytes.charCodeAt(i + 2) << 8) | bytes.charCodeAt(i + 3)) >>> 0
   return { width: at(16), height: at(20) }
+}
+/** A JPEG says its size in the first frame header, after its tables. */
+function jpegSize(head) {
+  const bytes = atob(head.slice(0, head.length - (head.length % 4)))
+  const at = (i) => bytes.charCodeAt(i)
+  for (let i = 2; at(i) === 0xff; i += 2 + at(i + 2) * 256 + at(i + 3)) {
+    if (at(i + 1) >= 0xc0 && at(i + 1) <= 0xc2) return { width: at(i + 7) * 256 + at(i + 8), height: at(i + 5) * 256 + at(i + 6) }
+  }
+  return null
 }
 const pct = (n) => `${(n * 100).toFixed(3)}%`
 // The outline stands `gap` pixels clear of the figure it marks.
@@ -376,7 +386,7 @@ export function mount(root, data, send) {
   function takeProof(proof) {
     if (!proof || !proof.document_id) return
     const stamp = [proof.document_id, proof.row_id, proof.field, proof.page, proof.note, (proof.image || '').length].join('|')
-    if (stamp === lastProof) return
+    if (stamp === lastProof && !ui.asking) return // the same answer sent twice
     lastProof = stamp
     if (proof.image) pages.set(`${proof.document_id}|${proof.page}`, proof.image)
     const total = !proof.row_id && !!proof.field
@@ -1480,14 +1490,14 @@ export function mount(root, data, send) {
 
 /* =================================================================== intake */
 
-const READABLE = /\.(eml|pdf|xlsx)$/i
+const READABLE = /\.(eml|pdf|xlsx|csv)$/i
 
 // What the sample email holds, unless the host says otherwise in `sample`.
 const SAMPLE = {
-  from: 'Dana Whitlock', subject: 'Tidewater Grading & Paving - 1/1/27 renewal submission', received: '2026-12-14',
+  from: 'Dana Whitlock', subject: 'Marlowick Grading & Paving - 1/1/27 renewal submission', received: '2026-12-14',
   files: [
     ['Quillhaven WC loss run 2022-2026.pdf', 'Workers\u2019 comp, five years'],
-    ['Brackwater auto losses.pdf', 'Auto, five years, one page a scan'],
+    ['Dunmarrow auto losses.pdf', 'Auto, five years, one page a scan'],
     ['GL loss run - prior carrier.pdf', 'General liability, 2022 and 2024'],
     ['Fennick GL 2025-2026.pdf', 'General liability, 2025 and 2026'],
     ['Fennick GL 2025 at year end.pdf', 'The same policy, valued a year ago'],
@@ -1518,7 +1528,7 @@ export function mountIntake(root, data, send) {
     const files = [...list]
     const good = files.filter((file) => READABLE.test(file.name))
     const bad = files.filter((file) => !READABLE.test(file.name))
-    refused = bad.length ? `${listed(bad.map((file) => file.name))} cannot be read here. Use an email saved as .eml, a PDF or an .xlsx workbook.` : null
+    refused = bad.length ? `${listed(bad.map((file) => file.name))} cannot be read here. Use an email saved as .eml, a PDF, or a spreadsheet saved as .xlsx or .csv.` : null
     if (!good.length) return render()
     sent = good.map((file) => file.name)
     render()
@@ -1543,7 +1553,7 @@ export function mountIntake(root, data, send) {
       (state.error || refused) && h('p', { key: 'err', class: 'alert', role: 'alert' }, refused || state.error.message || state.error),
       h('p', { class: 'ways' }, h('b', null, 'Drop the broker\u2019s email anywhere on this screen,'), ' or ',
         h('button', { type: 'button', class: 'link choose', onclick: choose }, 'choose files'), '.',
-        h('input', { type: 'file', multiple: true, accept: '.eml,.pdf,.xlsx', class: 'vh', tabindex: '-1', 'aria-hidden': 'true', onchange: (event) => { take(event.target.files); event.target.value = '' } })),
+        h('input', { type: 'file', multiple: true, accept: '.eml,.pdf,.xlsx,.csv', class: 'vh', tabindex: '-1', 'aria-hidden': 'true', onchange: (event) => { take(event.target.files); event.target.value = '' } })),
       h('p', { class: 'about' }, 'From an email, LossLift reads PDF loss runs. Upload a spreadsheet loss run on its own.'),
       recent.length > 0 && h('section', { key: 'recent', class: 'recent' }, h('h2', null, 'Open again'),
         h('ul', null, recent.map((item, i) => h('li', { key: item.id || i }, h('button', { type: 'button', class: 'link', onclick: () => send({ type: 'recent', id: item.id, nonce: ++nonce }) }, item.name || item.id), h('span', { class: 'under' }, [item.status_label, date(item.received)].filter(Boolean).join(', ')))))))
@@ -1552,7 +1562,7 @@ export function mountIntake(root, data, send) {
   function desk(busy) {
     if (busy) {
       const files = waitingFiles()
-      return h('div', { key: 'desk', class: 'landing' }, files.length > 0 && h('ul', { key: 'files', class: 'pile' }, files.map((file) => h('li', { key: file.name }, h('b', null, file.name), file.status && h('span', { class: 'under' }, file.status)))))
+      return h('div', { key: 'desk', class: 'landing' }, files.length > 0 && h('ul', { key: 'files', class: 'pile' }, files.map((file, i) => h('li', { key: `${i} ${file.name}` }, h('b', null, file.name), file.status && h('span', { class: 'under' }, file.status)))))
     }
     const sample = { ...SAMPLE, ...state.sample }
     return h('div', { key: 'desk', class: 'landing' }, state.sample_available && h('section', { key: 'sample', class: 'letter', 'aria-labelledby': 'll-sample' },
