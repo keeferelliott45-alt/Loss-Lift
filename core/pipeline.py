@@ -1131,6 +1131,46 @@ def has_claim_identifier(
     return claim_identifier(row, mapping, shapes) is not None
 
 
+#: "Policy GL-7740012  EFF 01/01/2023  EXP 01/01/2024": a policy, its term, and
+#: nothing else.
+_POLICY_HEADING = re.compile(
+    r"policy\s*(?:number|no\.?|num|#)?\s*:?\s*(?=\S*\d)[\w/.-]+(?P<rest>\b.*)", re.IGNORECASE
+)
+_TERM_WORDS = re.compile(
+    r"\b(?:policy|eff(?:ective)?|exp(?:iration|iry|ires)?|inception|term|period|dates?|"
+    r"from|to|through|thru|continued)\b", re.IGNORECASE
+)
+_TERM_DATE = re.compile(
+    r"\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}\b|\b\d{1,2}[ -][A-Za-z]{3,9}[ -]\d{2,4}\b"
+)
+#: "No losses reported for this policy period."
+_NO_LOSSES = re.compile(
+    r"[\W_]*(?:there\s+(?:are|were)\s+)?no\s+(?:known\s+)?(?:claims?|loss(?:es)?)\s+"
+    r"(?:(?:were|was|have\s+been|has\s+been)\s+)?(?:reported|recorded|found|on\s+(?:file|record))"
+    r"(?:\s+(?:for|in|during|under|to|this|the|policy|period|term|year|date))*[\W_]*",
+    re.IGNORECASE,
+)
+
+
+def is_section_heading(text: str) -> bool:
+    """Whether a printed line opens a policy's section and says nothing of a claim.
+
+    A run grouped by policy prints each policy's number and term above its
+    claims, and "No losses reported" where there are none. Such a line follows
+    the claim above it at the same pitch a wrapped description does, and was
+    folded into that claim's description. Only a line made of nothing else
+    qualifies: a policy number, dates and the words that introduce a term, or
+    the whole sentence. One other word or figure and it is not this line.
+    """
+    if _NO_LOSSES.fullmatch(text.strip()):
+        return True
+    heading = _POLICY_HEADING.fullmatch(text.strip())
+    if heading is None or not _TERM_DATE.search(heading["rest"]):
+        return False
+    rest = _TERM_WORDS.sub(" ", _TERM_DATE.sub(" ", heading["rest"]))
+    return not re.search(r"\w", rest)
+
+
 def is_structural_row(row: RawRow, mapping: ColumnMapping) -> bool:
     """True for section headings and page furniture, not claims.
 
@@ -1148,6 +1188,8 @@ def is_structural_row(row: RawRow, mapping: ColumnMapping) -> bool:
     Such a row goes on to be judged as a claim like any other; whether it
     becomes one is still the identifier vote's decision.
     """
+    if is_section_heading(row.text()):
+        return True
     index = mapping.index_of("claim_number")
     if index is None:
         return False

@@ -25,7 +25,7 @@ from decimal import Decimal
 import pymupdf
 import pytest
 
-from core.pipeline import _SECTION_COUNT, _document_total, build_mapping, run_pipeline
+from core.pipeline import _SECTION_COUNT, _document_total, build_mapping, is_section_heading, run_pipeline
 from core.review import canonical_status
 from core.schema import DocumentStatus, RawRow, RawTable
 
@@ -205,3 +205,34 @@ def test_an_amount_is_never_read_as_a_claim_count():
     assert _SECTION_COUNT.search("Subtotal claims 9,763.50") is None
     assert _SECTION_COUNT.search("Subtotal # Claims: 6").group(1) == "6"
     assert _SECTION_COUNT.search("Claim Count = 4 30,000.00").group(1) == "4"
+
+
+# --- the next section's heading is not this claim's description ---------------
+
+
+def test_a_policy_heading_never_joins_the_claim_above_it(tmp_path):
+    result = _read(tmp_path, split=False, empty_term=True)
+    assert [c.loss_description for c in result.document.claims] == [c[3] for c in TERM_A + TERM_B]
+    assert "R-19" not in _rules(result)  # the heading's policy number is not a lost claim
+    assert _status(result) is DocumentStatus.CLEAN
+
+
+def test_a_wrapped_description_still_joins_its_claim(tmp_path):
+    result = _read(tmp_path, split=False, total=None, trailing=("over policy holder fence",))
+    assert result.document.claims[-1].loss_description == "Sprinkler head sheared off over policy holder fence"
+
+
+@pytest.mark.parametrize("text, heading", [
+    ("Policy QTL7740012 EFF 01/01/2023 EXP 01/01/2024", True),
+    ("POLICY NO: AB 01", False),
+    ("Policy Number: AB-01-22 Policy Period: 01-Jun-2022 - 01-Jun-2023", True),
+    ("Policy AB-0122 eff 01/01/2023 insured fell on ice", False),
+    ("Policy AB-0122 eff 01/01/2023 reserve 5,000.00", False),
+    ("Policy AB-0122", False),
+    ("*** NO LOSSES REPORTED ***", True),
+    ("No claims were reported for this policy term", True),
+    ("No losses reported by claimant until surgery", False),
+    ("No injuries reported", False),
+])
+def test_what_counts_as_a_section_heading(text, heading):
+    assert is_section_heading(text) is heading
